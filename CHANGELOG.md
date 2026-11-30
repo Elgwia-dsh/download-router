@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project are documented here.
+项目的重要变更记录在此文件；README 只负责介绍，不写更新说明。
+
+## [1.0.0] — 2026-11-30
+
+首个公开版本：内核与 DSH 封装拆开，通用 CLI 成为一等公民。
+
+### Added
+
+- **通用 CLI**：`bin/dl.js`，零依赖（仅 Node 内置模块），任何 agent / 脚本 / 人都能直接调用。
+  `dl <url>`、`--status`、`--baseline`、`--probe <url>`、`--human`、`--result <file>`（供宿主程序做文件交接）。
+- **七套传输栈**：node（内置 https）· python（urllib）· curl · wget · aria2c · PowerShell IWR · Windows BITS。
+- **两条特殊路径**：yt-dlp（视频站）、git（仓库），按需显式启用。
+- **镜像变体**：GitHub 加速（ghfast.top / gh-proxy.com / ghproxy.net）、raw 镜像（gitmirror）、HuggingFace（hf-mirror.com）、npm（npmmirror.com）。
+- **按权限模式分区的基准**：`baseline.full.json` / `baseline.sandbox.json`，实测判定模式（curl 能否走 HTTPS），24 小时过期。
+- **判定与降级**：实时 < 基准 × 0.8 判假 pass 并降级；全级不达标时用 ≥ 基准 × 0.5 的最快一条（标记 `degraded`）；仍不行返回 `fallback`。
+- **自动发现**：Python（`python3` / `python` / `py -3`）、代理内核（`mihomo` / `clash` / `sing-box`，仅看配置与 `PATH`）、代理订阅（`~/.config/clash` / `~/.config/mihomo` 的 `profiles/`）。
+- **数据目录可写性自检**：首选目录写不了就退到系统临时目录，不因为写不了基准而中断下载。
+- **DSH 插件入口**：`dsh/index.js` 薄封装，注册 `download` / `download_status` / `download_baseline`。
+- 中英文 README、`config.example.json`、MIT LICENSE、`test.mjs`（21 项纯逻辑 + 2 项 live）。
+
+### Changed
+
+- 相对内部 0.1.x：入口从 `lib/index.js` 移到 `dsh/index.js`，`cli.js` 由 `bin/dl.js` 取代，`lib/index.js` 保留为兼容转出。
+- 配置结构改为「默认值 < 配置文件 < 环境变量 < 命令行」，所有主机路径默认为空并由自动发现填充。
+- 探测从「逐级串行」改为「所有候选一起匹配，分批并发（默认 4）」。
+- 镜像变体限制为 node 栈 × 最多 2 个镜像，避免探测成本翻倍。
+
+### Fixed
+
+- 代理内核拉起时 `-d` 传入 `undefined`，会在当前目录生成 `undefined/` 缓存目录。
+- 子进程在超时后可能不返回结果：现在 kill 后最多再等 1.5 秒强制交付。
+- aria2c 探测的 `-o` 传了绝对路径，某些构建会拒绝；改为文件名。
+- Python 脚本路径用 `fileURLToPath` 解析，避免 Windows 盘符被 URL 化后读不到。
+
+### Known limits
+
+- 沙箱降权下 curl / IWR / BITS 恒不可用（系统 TLS 栈拿不到凭证），这是权限模型决定的。
+- Node 使用内置 Mozilla CA，不认系统证书存储；内网私有 CA 需 `NODE_EXTRA_CA_CERTS`。
+- 分片多线程（`shards`）保留配置位，默认关闭。

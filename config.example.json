@@ -1,0 +1,26 @@
+{
+  "destDir": "~/Downloads",
+  "proxy": {
+    "url": "http://127.0.0.1:7890",
+    "autoStart": true,
+    "exe": "",
+    "configDir": "",
+    "profile": ""
+  },
+  "python": "",
+  "curl": "",
+  "wget": "",
+  "aria2c": "",
+  "pwsh": "",
+  "ytdlp": "",
+  "git": "",
+  "cookies": "",
+  "probeBytes": 1048576,
+  "probeTimeoutMs": 8000,
+  "probeConcurrency": 4,
+  "failRatio": 0.8,
+  "floorRatio": 0.5,
+  "baselineTtlHours": 24,
+  "timeoutMs": 600000,
+  "mirrors": true
+}

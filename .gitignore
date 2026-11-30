@@ -1,0 +1,10 @@
+node_modules/
+*.log
+.DS_Store
+config.local.json
+baseline.*.json
+history.jsonl
+tmp/
+*.legacy.js
+undefined*
+*.bad-*
