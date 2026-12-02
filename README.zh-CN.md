@@ -2,9 +2,142 @@
 
 [English](README.md) · **简体中文**
 
-多路径下载调度器。**零依赖**、纯 Node CLI（`node >= 18`），任何 agent、脚本或人都能直接调用；另带一个 DSH 插件入口。
+给「一条下载路径不够用」的机器准备的多路径下载调度器。零依赖，纯 Node CLI（`node >= 18`），任何 agent、脚本或人都能直接调用。
 
-一次下载不再靠试错：先量基准，再让所有可用路径**一起匹配**，选最快且不拖后腿的一条；不行就降级；全挂就回退人工。整个过程在脚本里完成，**不需要模型参与决策**——调用一次，拿结果。
+它的重点不是「一条条试，试到通为止」，而是先量清楚每条路在**这台机器上**到底能做到多少，再一次性匹配所有候选，最后只走最快的那条——整个过程在脚本里完成，中间没有模型。
+
+## 为什么需要它
+
+普通下载器只有一条传输路径。这条路径在你机器上坏了，所有下载就都失败；常见反应是重试、换工具，再让 agent 多跑几轮猜。
+
+两个真实的起因：
+
+- 在降权的 Windows 沙箱里，`curl`、`PowerShell`、`git` 拿不到 TLS 凭证（Schannel 报 `SEC_E_NO_CREDENTIALS`），而 `node`、`python` 走 OpenSSL 一切正常。坏的是其中一条路，不是网络。
+- 同一条路可能「通但慢」：没有基准就没有依据说「它今天不是慢，而是远低于它自己的水平」，调度器只能干等或放弃。
+
+download-router 把这两件事都变成调度问题：测量、比较、选择、降级、兜底。
+
+## 工作原理
+
+```
+            ┌──────────────────────────────────────────────┐
+   URL ───▶ │ 1. 探测环境：工具、代理、系统 TLS 是否可用     │
+            └───────────────────┬──────────────────────────┘
+                                ▼
+            ┌──────────────────────────────────────────────┐
+            │ 2. 测基准：每条路 × 每类目标，各取 1 MB       │
+            └───────────────────┬──────────────────────────┘
+                                ▼
+            ┌──────────────────────────────────────────────┐
+            │ 3. 生成候选：路径 × {原地址, 镜像}            │
+            └───────────────────┬──────────────────────────┘
+                                ▼
+            ┌──────────────────────────────────────────────┐
+            │ 4. 探测：所有候选，每批 4 路并发              │
+            └───────────────────┬──────────────────────────┘
+                                ▼
+     ┌──────────────────────────┴───────────────────────────┐
+     │ 5. 判定：实时速度 vs 该路径自己的基准                 │
+     │    ≥ 80% 合格 ｜ < 80% 本轮跳过该路径                 │
+     └──────────────────────────┬───────────────────────────┘
+                                ▼
+      ┌─────────────────────────┴──────────────────────────┐
+      │ 6. 只走最快的那条真正下载                          │
+      │    全不合格 → 用 ≥50% 基准的最快一条（degraded）    │
+      │    连兜底线都不到 → 回落人工（fallback）            │
+      └────────────────────────────────────────────────────┘
+```
+
+### 1. 探测环境
+
+不假设、只实测：
+
+- 哪些传输工具存在（`python3`/`python`/`py`、`curl`、`wget`、`aria2c`、`pwsh`/`powershell`、`yt-dlp`、`git`）
+- 代理端口是否在听、能不能找到内核与订阅文件
+- **系统 TLS 栈本身是否可用**——对已知 HTTPS 端点发一次 `curl`，据此判定 `full` 还是 `sandbox` 模式
+
+没有硬编码路径：先看配置，再查 `PATH`，都没有就当这条路径不存在。
+
+### 2. 测基准
+
+每条可用路径对每类目标（境外 / 境内）各取样 1 MB，记录速度、耗时、状态与错误。结果按权限模式分开存：
+
+```
+~/.download-router/baseline.full.json      # 系统 TLS 栈可用
+~/.download-router/baseline.sandbox.json   # 降权环境
+```
+
+基准**按路径、按目标类别分开**是有意的：`curl` 走代理与 `python` 直连是两次不同的测量，境内镜像与 GitHub release 也不可混为一谈。
+
+基准 24 小时过期；模式或代理状态一变立刻重测。过期后的第一次下载会重新测。
+
+### 3–4. 候选与探测
+
+候选是两个集合的组合：
+
+- **路径**：当前环境可用的所有「传输栈 × 直连/代理」
+- **地址变体**：原地址，加上已知站点的镜像形式（GitHub 加速、HF 镜像、npm 镜像），镜像最多取两个、只配 node 栈
+
+全部候选按每批 4 路并发探测，用 `Range: bytes=0-1048575` 取 1 MB，所以测到的是**这个文件在这条路上**的真实速度，不是合成测速。
+
+分批是有原因的：八条路同时探测会互抢同一个出口带宽，每条都显得慢；四路一批才能让数字有意义。
+
+### 5. 判定
+
+每个探测结果与**该路径自己的基准**（同目标类别）比较：
+
+| 情况 | 判定 |
+| --- | --- |
+| 探测失败 | `fail` |
+| 文件总大小 ≤ 取样量（小文件） | `ok`——不按速度判 |
+| 实时 ≥ 基准 × 0.8 | `ok` |
+| 实时 < 基准 × 0.8 | `slow`——**仅本轮任务**跳过这条路径 |
+
+两条豁免让规则站得住：
+
+- **小文件不按速度判**。710 字节的文件天生只有 0.5 KB/s，按速度判会否掉所有路径。
+- **没有基准就不比较**。这类路径允许使用，但排在测过的路径之后。
+
+### 6. 下载、降级、兜底
+
+路径按层级（1 → 4）依次消费。同一层内，合格路径按探测速度从快到慢依次真下，失败换下一个。
+
+某一层全部不合格，就降到下一层。当**所有**层都不合格：
+
+1. 取「仍 ≥ 基准 50%」里最快的一条直接用，结果标 `degraded: true`
+2. 连这条也不达标，返回 `fallback: true`，附上 URL、建议落盘路径和实测数据——交回人工或调用方，而不是继续硬猜
+
+下载预算是全程共享的：一个 `--timeout` 同时覆盖探测与所有重试，避免八条路径各超时一次把任务拖死。
+
+## 路径清单
+
+一条「路径」= 传输栈 + 直连/代理。可用性由探测决定：没有 aria2c 就不会出现 aria2 路径。
+
+| 级别 | 路径 | 依赖 | 沙箱 |
+| --- | --- | --- | --- |
+| 1 | `node-direct` / `node-proxy` | Node 内置 https | 可用 |
+| 2 | `python-direct` / `python-proxy` | 任意 Python 3 | 可用 |
+| 3 | `curl-direct/proxy` | curl | **仅全权限** |
+| 3 | `wget-direct/proxy` | wget | 可用（OpenSSL 构建） |
+| 3 | `aria2-direct/proxy` | aria2c | 可用 |
+| 3 | `iwr-direct/proxy` | PowerShell | **仅全权限** |
+| 4 | `bits` | Windows BITS | **仅全权限** |
+| 4 | `yt-dlp` / `git` | 对应工具 | 需显式 `--special` |
+
+同一级内按目标排序：**境外代理优先，境内直连优先**。
+
+特殊路径要显式开启，因为它们改变了「下载」的含义：`yt-dlp` 自带分段合并与 cookie 处理，`git clone` 得到的是工作树而不是一个文件。
+
+## 镜像
+
+对已知站点额外生成地址变体，与原地址一起参与匹配；镜像失败不影响原源。
+
+| 站点 | 镜像 |
+| --- | --- |
+| GitHub release | `ghfast.top` / `gh-proxy.com` / `ghproxy.net` |
+| raw.githubusercontent.com | 同上 + `raw.gitmirror.com` |
+| huggingface.co | `hf-mirror.com` |
+| registry.npmjs.org | `registry.npmmirror.com` |
 
 ## 快速开始
 
@@ -21,65 +154,14 @@ node bin/dl.js <url> --dest ./file.zip --sha256 <hex>
 # 看环境、后端、基准
 node bin/dl.js --status
 
-# 重测基准（换网络 / 开关代理后跑一次）
+# 重测基准（换网 / 开关代理后）
 node bin/dl.js --baseline
 
 # 只测速不下载
 node bin/dl.js --probe <url>
 ```
 
-输出默认是 JSON（机器可读），`--human` 给一行摘要。退出码：`0` 成功，`1` 失败/回退人工，`2` 用法错误。
-
-## 路径清单
-
-一条「路径」= 传输栈 + 直连/代理。可用性由本机探测决定：没有 aria2c 就不会出现 aria2 路径。
-
-| 级别 | 路径 | 依赖 | 沙箱 |
-| --- | --- | --- | --- |
-| 1 | `node-direct` / `node-proxy` | Node 内置 https | 可用 |
-| 2 | `python-direct` / `python-proxy` | 任意 Python 3 | 可用 |
-| 3 | `curl-direct/proxy` | curl | **仅全权限**（沙箱里系统 TLS 栈拿不到凭证） |
-| 3 | `wget-direct/proxy` | wget | 可用（OpenSSL 构建） |
-| 3 | `aria2-direct/proxy` | aria2c | 可用 |
-| 3 | `iwr-direct/proxy` | PowerShell | **仅全权限** |
-| 4 | `bits` | Windows BITS | **仅全权限** |
-| 4 | `yt-dlp` / `git` | 对应工具 | 需显式 `--special` |
-
-同一级内按目标分类排序：**境外站代理优先，境内站直连优先**。
-
-## 镜像变体
-
-对已知站点额外生成候选（与原 URL 一起参与匹配，失败不影响原源）：
-
-| 站点 | 镜像 |
-| --- | --- |
-| GitHub release | `ghfast.top` / `gh-proxy.com` / `ghproxy.net` |
-| raw.githubusercontent.com | 同上 + `raw.gitmirror.com` |
-| huggingface.co | `hf-mirror.com` |
-| registry.npmjs.org | `registry.npmmirror.com` |
-
-`--no-mirrors` 关闭。
-
-## 基准与判定
-
-部署时（或环境变化后）对每条可用路径 × 每类目标各取样 1 MB，记下速度：
-
-- 实时速度 **< 基准 × 0.8** → 该路径本轮判假 pass，降级到下一级；
-- 所有级都假 pass → 用「最快且 **≥ 基准 × 0.5**」的一条硬下，结果标 `degraded`；
-- 连兜底线都过不了 → `fallback: true`，给出 URL 与建议落盘路径，交回人工。
-
-小文件（总大小 ≤ 取样量）不按速度判——710 B 的文件天然只有 0.5 KB/s。
-
-基准 24 小时过期；换模式/开关代理也会触发重测。调参：`failRatio` / `floorRatio` / `baselineTtlHours`。
-
-## 两种模式
-
-基准按权限模式分开存：
-
-- `baseline.full.json` —— 全权限，所有路径可用。
-- `baseline.sandbox.json` —— 沙箱降权（Windows 上 Low Integrity），系统 TLS 栈不可用，只跑 OpenSSL 系路径。
-
-模式由实测判定（curl 能否走通 HTTPS），不靠猜。
+输出默认是 JSON（`--human` 给一行摘要）。退出码：`0` 成功，`1` 失败/回退人工，`2` 用法错误。
 
 ## 配置
 
@@ -89,29 +171,34 @@ node bin/dl.js --probe <url>
 node bin/dl.js <url> --config ./config.local.json
 ```
 
-配置文件默认位置 `~/.download-router/config.json`（可选）；`config.example.json` 是模板。环境变量：`DL_DEST` / `DL_PROXY` / `DL_PYTHON` / `DL_CURL` / `DL_WGET` / `DL_ARIA2C` / `DL_YTDLP` / `DL_GIT` / `DL_COOKIES` / `DL_HOME` / `DL_TIMEOUT`。
+默认配置路径 `~/.download-router/config.json`（可选），模板见 `config.example.json`。环境变量：`DL_DEST` / `DL_PROXY` / `DL_PYTHON` / `DL_CURL` / `DL_WGET` / `DL_ARIA2C` / `DL_YTDLP` / `DL_GIT` / `DL_COOKIES` / `DL_HOME` / `DL_TIMEOUT`。
 
-**所有主机相关路径都留空由自动发现**：`python` 依次试 `python3` / `python` / `py -3`；代理内核只查配置与 `PATH`（`mihomo` / `clash` / `sing-box`），不猜盘符。换台机器不需要改代码。
+所有主机相关路径默认留空、运行时发现；数据目录会做可写性自检，写不了就退到系统临时目录，只读的家目录不会拖垮下载。
 
-## DSH 插件
+## 数据文件
 
-`dsh/index.js` 是薄封装：注册 `download` / `download_status` / `download_baseline` 三个工具，内部 spawn 同一个 CLI，结果走文件交接。装法：
+| 文件 | 内容 |
+| --- | --- |
+| `baseline.<mode>.json` | 每条路径 × 每类目标：`{ok, kbps, ms, bytes, status, error, at}` |
+| `history.jsonl` | 每个完成任务一行：URL、选中路径、速度、尝试记录、各层结果 |
 
-```json
-// profile package.json
-"dependencies": { "dsh-download-router": "link:/path/to/dsh-download-router" },
-"dsh": { "profile": { "bundles": ["...", "dsh-download-router"] } }
-```
+都在数据目录下（默认 `~/.download-router`）。
 
-bundle 自带 `cordis.patch.yml` 只有通用默认值；本机特有的路径（内核 exe、订阅文件）写在 **profile 的 patch** 里覆盖，不随仓库发布。
+## 设计取舍
+
+- **先探测，再单路下载**。两条路同时下整个文件会平分带宽、重复写盘；每条 1 MB 的探测已经足够排序。
+- **基准按路径而不是按站点**。同一个 `node` 栈，境内直连快、代理慢，境外反过来。
+- **模式分离不是摆设**。沙箱废掉系统 TLS 栈，这不是「网慢」；测一次之后直接跳过这些路径，能省掉全部探测时间。
+- **小文件豁免速度判定**（见上）。否则每次下一份配置都像失败。
+- **镜像数量封顶**（node 栈 × 2）。镜像无限扩张只会放大探测成本，不会让选择更好。
 
 ## 已知限制
 
-- 沙箱模式下 curl / IWR / BITS 恒不可用，这是权限模型决定的，不是本工具能修的。
-- 私有 CA：Node 用内置 Mozilla CA，不认系统证书存储；需要 `NODE_EXTRA_CA_CERTS`。
-- Cloudflare 盾 / JS 挑战 / 登录态：纯 HTTP 客户端会被挡，需要人工或浏览器。
-- `shards` 配置位已留，分片多线程默认关闭。
-- yt-dlp 需要本机已装并有可用 cookie；git clone 需要能连仓库。
+- 沙箱降权下 curl / IWR / BITS 恒不可用，这是权限模型决定的，不是本工具能修的。
+- 私有 CA：Node 用内置 Mozilla 证书库，不认系统存储；需要 `NODE_EXTRA_CA_CERTS`。
+- Cloudflare 盾、JS 挑战、登录页会挡住纯 HTTP 客户端，需要浏览器或人工。
+- `shards` 是保留配置位，多连接分片默认关闭。
+- yt-dlp 需本机已装、可能还需 cookie；git clone 需要能连仓库。
 
 ## 自检
 
