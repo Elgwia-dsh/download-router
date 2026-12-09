@@ -154,8 +154,8 @@ For a few known sites it also tries mirror addresses. A dead mirror never breaks
 # download into the system Downloads folder
 node bin/dl.js https://example.com/file.zip
 
-# or install globally (the command is `dl-router`)
-npm i -g .
+# or install globally (command `dl-router`; the npm package is `multiroute-dl`)
+npm i -g multiroute-dl
 
 # pick a location, verify the checksum
 node bin/dl.js <url> --dest ./file.zip --sha256 <hex>

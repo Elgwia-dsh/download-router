@@ -154,8 +154,8 @@ download-router 干的事很简单：先看清楚这台机器上有哪些路、�
 # 下到系统「下载」文件夹
 node bin/dl.js https://example.com/file.zip
 
-# 装到全局之后（命令叫 dl-router）
-npm i -g .
+# 装到全局之后（命令叫 dl-router；npm 包名是 multiroute-dl）
+npm i -g multiroute-dl
 
 # 指定存哪、顺便校验
 node bin/dl.js <url> --dest ./file.zip --sha256 <hex>
