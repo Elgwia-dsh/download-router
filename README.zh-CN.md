@@ -186,6 +186,24 @@ node bin/dl.js <url> --config ./config.local.json
 
 所有跟机器有关的路径默认都是空的，运行时自己找。存数据的目录会先探一下能不能写，写不了就换到系统临时目录——不会因为家目录只读就整件事卡死。
 
+### 安全闸
+
+下载前先过两道校验（`lib/guard.js`）：
+
+- **目标地址**：只允许 http/https；默认拒绝 `localhost`、`127.0.0.0/8`、`::1`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、CGNAT 段和 IPv6 本地地址。要下内网资源，把 `security.allowPrivateHosts` 设成 `true`。
+- **落盘路径**：路径规范化、解析符号链接后，必须落在允许的根目录内（默认：当前工作目录 + 用户「下载」目录）。`../` 穿越、换盘符一律拒绝。要放开就配 `security.allowedDestRoots`，或用环境变量 `DL_ALLOWED_DEST_ROOTS`（分号分隔）。
+
+校验不通过时**不探测、不落盘**，直接返回 `blocked: true` 和原因。
+
+```json
+{
+  "security": {
+    "allowPrivateHosts": false,
+    "allowedDestRoots": ["D:/downloads"]
+  }
+}
+```
+
 ## 它会记什么
 
 | 文件 | 里面是什么 |

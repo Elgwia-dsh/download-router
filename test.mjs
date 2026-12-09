@@ -10,6 +10,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { classify, planRoutes, mirrorCandidates, routeUsable, ROUTES } from './lib/routes.js';
 import { resolveConfig, defaultConfig } from './lib/config.js';
+import { validateTarget, validateDest, checkDownload } from './lib/guard.js';
 
 let pass = 0;
 let fail = 0;
@@ -106,6 +107,58 @@ t('config: 文件覆盖生效', () => {
     assert.equal(c.failRatio, 0.7);
     assert.equal(c.proxy.url, 'http://127.0.0.1:1080');
     assert.equal(c.proxy.autoStart, defaultConfig().proxy.autoStart);
+});
+
+/* 安全闸 */
+t('guard: 拒绝 localhost', () => {
+    assert.equal(validateTarget('http://localhost:8080/a.bin').ok, false);
+});
+t('guard: 拒绝 127.0.0.1', () => {
+    assert.equal(validateTarget('http://127.0.0.1/a.bin').ok, false);
+});
+t('guard: 拒绝内网段', () => {
+    for (const h of ['10.1.2.3', '192.168.1.1', '172.16.0.9', '169.254.1.1']) {
+        assert.equal(validateTarget(`http://${h}/a.bin`).ok, false, h);
+    }
+});
+t('guard: 拒绝非 http(s) 协议', () => {
+    assert.equal(validateTarget('file:///C:/Windows/win.ini').ok, false);
+    assert.equal(validateTarget('ftp://example.com/a.bin').ok, false);
+});
+t('guard: 允许公网 https', () => {
+    const r = validateTarget('https://github.com/a/b.zip');
+    assert.equal(r.ok, true);
+    assert.equal(r.host, 'github.com');
+});
+t('guard: 显式放行私网', () => {
+    assert.equal(validateTarget('http://127.0.0.1/a.bin', { allowPrivateHosts: true }).ok, true);
+});
+t('guard: 落盘必须落在允许根内', () => {
+    const roots = [process.cwd()];
+    const inside = validateDest(join(process.cwd(), '_t', 'a.bin'), roots);
+    assert.equal(inside.ok, true);
+    const outside = validateDest(join(process.cwd(), '..', 'a.bin'), roots);
+    assert.equal(outside.ok, false);
+});
+t('guard: ../ 穿越被拒', () => {
+    const roots = [join(process.cwd(), 'sub')];
+    assert.equal(validateDest(join(process.cwd(), 'sub', '..', 'x.bin'), roots).ok, false);
+});
+t('guard: 组合校验（公网 + 根内）通过', () => {
+    const r = checkDownload({
+        url: 'https://example.com/a.bin',
+        dest: join(process.cwd(), '_t', 'a.bin'),
+        security: { allowedDestRoots: [process.cwd()] },
+    });
+    assert.equal(r.ok, true);
+});
+t('guard: 组合校验（私网）被拒', () => {
+    const r = checkDownload({
+        url: 'http://127.0.0.1/a.bin',
+        dest: join(process.cwd(), 'a.bin'),
+        security: { allowedDestRoots: [process.cwd()] },
+    });
+    assert.equal(r.ok, false);
 });
 
 /* CLI 冒烟 */

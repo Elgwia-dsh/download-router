@@ -186,6 +186,24 @@ The default config is `~/.download-router/config.json` (optional); see `config.e
 
 Every machine-specific path is empty by default and found at runtime. The data folder is checked for writability first; if it cannot be written, the system temp folder is used instead — a read-only home folder never blocks a download.
 
+### Safety gate
+
+Two checks run before any download (`lib/guard.js`):
+
+- **Target URL** — http/https only. `localhost`, `127.0.0.0/8`, `::1`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, CGNAT and IPv6 local ranges are refused by default. Downloading from a private host needs `security.allowPrivateHosts: true`.
+- **Destination path** — normalised and symlink-resolved, then it must sit inside an allowed root (default: current working directory + the user's Downloads folder). `../` escapes and drive changes are refused. Widen it with `security.allowedDestRoots` or `DL_ALLOWED_DEST_ROOTS` (semicolon-separated).
+
+A failed check means no probing and no writing — the call returns `blocked: true` with the reason.
+
+```json
+{
+  "security": {
+    "allowPrivateHosts": false,
+    "allowedDestRoots": ["D:/downloads"]
+  }
+}
+```
+
 ## What it remembers
 
 | File | Contents |
