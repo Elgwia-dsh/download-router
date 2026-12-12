@@ -3,6 +3,40 @@
 All notable changes to this project are documented here.
 项目的重要变更记录在此文件；README 只负责介绍，不写更新说明。
 
+## [1.0.2] — 2026-12-12
+
+权限以宿主为上限：下载与测速共用一套判定，参数和配置文件都只能收窄。
+
+### Added
+
+- `lib/permission.js`：权限天花板。三种模式（`read-only` / `workspace-write` / `danger-full-access`）
+  与 DSH 一致；来源只有两个——显式传入的 `permission`，或环境变量 `DSH_PERMISSION_MODE` /
+  `DSH_WORKSPACE_ROOT`（也认 `DL_HOST_MODE` / `DL_HOST_ROOTS`）。
+- `lib/paths.js`：`realResolve` / `isUnder` 抽出来，`guard` 与 `permission` 共用。
+- `--status` 输出新增 `permission` 段：模式、来源、可写根、`canWrite`。
+- 只读会话的拒绝是显式的：`blocked: true` + `code: "permission"`，不探测、不落盘。
+- 数据目录必须落在可写根内，越界时自动搬到第一个可写根下的 `.download-router`。
+
+### Changed
+
+- 落盘根的判定：宿主权限是上限，`security.allowedDestRoots` 只能收窄；交集为空即**一个根都不许写**
+  （不再退回「工作目录 + 下载目录」的默认值）。
+- `validateDest(dest, [])` 现在表示「不许写」，不再回落到默认根。
+- `--mode full` 只在宿主本来就是 `danger-full-access` 时生效；其余情况自动降成 `sandbox`。
+- 测速（`runBaseline` / `writeBaseline`）走同一套权限判定：写不了就不测、不写，返回 `persisted: false`。
+- 历史记录 `history.jsonl` 在不可写时直接跳过。
+- 配置文件里的 `permission` 一律忽略：权限不能靠改 config.json 放宽。
+
+### Fixed
+
+- 只读 / 未知权限不再被当成 `workspace-write`：两样来源都拿不到时按只读处理（fail closed）。
+
+## [1.0.1] — 2026-12-11
+
+### Added
+
+- `config.mode`：可由宿主指定 `sandbox` / `full` 强制传输模式，内核不再自己判断成完整权限。
+
 ## [1.0.0] — 2026-11-30
 
 首个公开版本：内核与 DSH 封装拆开，通用 CLI 成为一等公民。

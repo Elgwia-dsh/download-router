@@ -184,14 +184,16 @@ node bin/dl.js <url> --config ./config.local.json
 
 The default config is `~/.download-router/config.json` (optional); see `config.example.json`. Environment: `DL_DEST` / `DL_PROXY` / `DL_PYTHON` / `DL_CURL` / `DL_WGET` / `DL_ARIA2C` / `DL_YTDLP` / `DL_GIT` / `DL_COOKIES` / `DL_HOME` / `DL_TIMEOUT`.
 
-Every machine-specific path is empty by default and found at runtime. The data folder is checked for writability first; if it cannot be written, the system temp folder is used instead — a read-only home folder never blocks a download.
+Every machine-specific path is empty by default and found at runtime. The data folder is first confined to
+a root the host allows, then checked for writability; a read-only session writes nothing at all (not even
+the temp file that probes writability).
 
 ### Safety gate
 
 Two checks run before any download (`lib/guard.js`):
 
 - **Target URL** — http/https only. `localhost`, `127.0.0.0/8`, `::1`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, CGNAT and IPv6 local ranges are refused by default. Downloading from a private host needs `security.allowPrivateHosts: true`.
-- **Destination path** — normalised and symlink-resolved, then it must sit inside an allowed root (default: current working directory + the user's Downloads folder). `../` escapes and drive changes are refused. Widen it with `security.allowedDestRoots` or `DL_ALLOWED_DEST_ROOTS` (semicolon-separated).
+- **Destination path** — normalised and symlink-resolved, then it must sit inside an allowed root. `../` escapes and drive changes are refused. The allowed roots come from the permission ceiling below; `security.allowedDestRoots` can only narrow them.
 
 A failed check means no probing and no writing — the call returns `blocked: true` with the reason.
 
@@ -203,6 +205,24 @@ A failed check means no probing and no writing — the call returns `blocked: tr
   }
 }
 ```
+
+### Permission ceiling
+
+Where it may write is decided by the **host**, not by arguments (`lib/permission.js`):
+
+| Host mode | Download | Speed test (writes a baseline) |
+| --- | --- | --- |
+| `read-only` | refused: no probing, no writing | refused: a baseline is a file too |
+| `workspace-write` | workspace / extra granted dirs only; the data dir moves inside | allowed; the baseline lands inside as well |
+| `danger-full-access` | configured allow-list + host writable roots | allowed |
+
+- Two sources only: an explicit `permission` (the DSH adapter reads it from the host service, in-process)
+  or the environment (`DSH_PERMISSION_MODE` / `DSH_WORKSPACE_ROOT`, also `DL_HOST_MODE` / `DL_HOST_ROOTS`).
+  A `permission` block in the config **file** is ignored — a config file anyone can edit is not a
+  permission source.
+- Neither source available → treated as read-only, never assumed to be full access.
+- `--mode full` only applies when the host really is `danger-full-access`; otherwise it is demoted to
+  `sandbox`.
 
 ## What it remembers
 

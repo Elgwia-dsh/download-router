@@ -184,14 +184,16 @@ node bin/dl.js <url> --config ./config.local.json
 
 配置默认放 `~/.download-router/config.json`（可以不建），模板见 `config.example.json`。环境变量：`DL_DEST` / `DL_PROXY` / `DL_PYTHON` / `DL_CURL` / `DL_WGET` / `DL_ARIA2C` / `DL_YTDLP` / `DL_GIT` / `DL_COOKIES` / `DL_HOME` / `DL_TIMEOUT`。
 
-所有跟机器有关的路径默认都是空的，运行时自己找。存数据的目录会先探一下能不能写，写不了就换到系统临时目录——不会因为家目录只读就整件事卡死。
+所有跟机器有关的路径默认都是空的，运行时自己找。数据目录会先确认落在权限允许的根内，再探能不能写；
+只读会话一个字节都不落盘（连「探一下能不能写」的临时文件都不建）。
 
 ### 安全闸
 
 下载前先过两道校验（`lib/guard.js`）：
 
 - **目标地址**：只允许 http/https；默认拒绝 `localhost`、`127.0.0.0/8`、`::1`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、CGNAT 段和 IPv6 本地地址。要下内网资源，把 `security.allowPrivateHosts` 设成 `true`。
-- **落盘路径**：路径规范化、解析符号链接后，必须落在允许的根目录内（默认：当前工作目录 + 用户「下载」目录）。`../` 穿越、换盘符一律拒绝。要放开就配 `security.allowedDestRoots`，或用环境变量 `DL_ALLOWED_DEST_ROOTS`（分号分隔）。
+- **落盘路径**：路径规范化、解析符号链接后，必须落在允许的根目录内。`../` 穿越、换盘符一律拒绝。
+  允许的根由「权限天花板」定（见下），`security.allowedDestRoots` 只能在里面收窄。
 
 校验不通过时**不探测、不落盘**，直接返回 `blocked: true` 和原因。
 
@@ -203,6 +205,22 @@ node bin/dl.js <url> --config ./config.local.json
   }
 }
 ```
+
+### 权限天花板
+
+能写到哪儿由**宿主**决定，不是由参数决定（`lib/permission.js`）：
+
+| 宿主模式 | 下载 | 测速（写基准） |
+| --- | --- | --- |
+| `read-only` | 拒绝：不探测、不落盘 | 拒绝：基准也是文件 |
+| `workspace-write` | 只写工作区 / 宿主额外授予的目录；数据目录搬进去 | 允许，基准同样落在里面 |
+| `danger-full-access` | 配置白名单 + 宿主可写根 | 允许 |
+
+- 来源只有两个：显式传入的 `permission`（DSH 适配层从宿主服务取，进程内取值）或环境变量
+  `DSH_PERMISSION_MODE` / `DSH_WORKSPACE_ROOT`（也认 `DL_HOST_MODE` / `DL_HOST_ROOTS`）。
+  **配置文件里的 `permission` 一律忽略**——写一份 config.json 就能放宽权限的设计不成立。
+- 两样都给不出来 → 按只读处理，不会自己判断成完整权限。
+- `--mode full` 只在宿主本来就是 `danger-full-access` 时生效；其余情况自动降成 `sandbox`。
 
 ## 它会记什么
 

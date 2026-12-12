@@ -8,6 +8,10 @@
  *   dl --baseline
  *   dl --probe <url>
  *
+ * 权限：以宿主为上限（环境变量 DSH_PERMISSION_MODE / DSH_WORKSPACE_ROOT，
+ * 或宿主注入的 DL_HOST_MODE / DL_HOST_ROOTS）。--mode 只能更严，不能更松；
+ * 宿主是只读时，下载与测速都会被拒绝。
+ *
  * 输出默认是 JSON（机器可读），--human 输出一行摘要。
  * 退出码：0 成功；1 失败/回退人工；2 用法错误。
  */
@@ -18,7 +22,10 @@ import { resolveConfig, defaultConfig } from '../lib/config.js';
 import { detectAll } from '../lib/detect.js';
 import { download, probeUrl } from '../lib/router.js';
 import { readBaseline, runBaseline } from '../lib/baseline.js';
+import { clampTransportMode, describePermission, fromEnv as permissionFromEnv, resolvePermission } from '../lib/permission.js';
 import { ROUTES, SPECIAL_ROUTES, BENCH_TARGETS } from '../lib/routes.js';
+
+export const VERSION = '1.0.2';
 
 /** 结果写 stdout，或写 --result 指定的文件（插件用它做文件交接）。 */
 function emit(obj, resultFile) {
@@ -42,7 +49,14 @@ function parseArgs(argv) {
     return out;
 }
 
+/** 配置来源：--config 文件 → DL_CONFIG_JSON 环境变量（不落盘的交接方式）→ 默认文件。 */
 function loadFileConfig(args) {
+    if (process.env.DL_CONFIG_JSON) {
+        try { return JSON.parse(process.env.DL_CONFIG_JSON); } catch (e) {
+            console.error(`[dl] DL_CONFIG_JSON 解析失败 (${e.message})`);
+            return {};
+        }
+    }
     const explicit = args.config ? String(args.config) : join(homedir(), '.download-router', 'config.json');
     if (!existsSync(explicit)) return {};
     try { return JSON.parse(readFileSync(explicit, 'utf8')); } catch (e) {
@@ -67,9 +81,15 @@ async function main() {
     if (args.mirrors === false) explicit.mirrors = false;
     if (args.timeout) explicit.timeoutMs = Number(args.timeout);
     if (args.proxy) explicit.proxy = { ...defaultConfig().proxy, url: String(args.proxy) };
-    const cfg = resolveConfig(loadFileConfig(args), explicit);
 
-    if (args.version) { console.log('download-router 1.0.0'); return; }
+    // 宿主权限：环境里带了就用，没带则下游按只读处理。
+    const hostPermission = permissionFromEnv();
+    if (hostPermission) explicit.permission = hostPermission;
+    const cfg = resolveConfig(loadFileConfig(args), explicit);
+    const gate = resolvePermission(cfg);
+    const permissionText = describePermission(gate.permission);
+
+    if (args.version) { console.log(`download-router ${VERSION}`); return; }
     if (args.help || args.h) {
         console.log(`download-router — 多路径下载调度器
 
@@ -83,13 +103,19 @@ async function main() {
 选项：
   --sha256 <hex>           校验摘要
   --timeout <ms>           下载预算（默认 600000）
-  --mode auto|sandbox|full 强制权限模式
+  --mode auto|sandbox|full 传输模式（只能比宿主权限更严）
   --special ytdlp|git      走视频/仓库特殊路径
   --refresh                强制重测基准
   --no-mirrors             不用镜像变体
   --config <file>          配置文件（默认 ~/.download-router/config.json）
   --human                  人类可读输出
   --json                   JSON 输出（默认）
+
+权限：以下载/测速能写到哪，由宿主决定
+  read-only          一律不落盘（下载与测速都拒绝）
+  workspace-write    只写工作区（及宿主额外授予的目录）
+  danger-full-access 放开到配置白名单
+  宿主没给策略时按只读处理，不会自己判断成完整权限。
 `);
         return;
     }
@@ -99,7 +125,15 @@ async function main() {
         const b = readBaseline(cfg, env.mode);
         const out = {
             ok: true,
-            version: '1.0.0',
+            version: VERSION,
+            permission: {
+                mode: gate.permission.mode,
+                source: gate.permission.source,
+                unknown: Boolean(gate.permission.unknown),
+                writableRoots: gate.permission.writableRoots,
+                canWrite: gate.canWrite,
+                text: permissionText,
+            },
             config: { destDir: cfg.destDir, dataDir: cfg.dataDir, mirrors: cfg.mirrors },
             env,
             baseline: b ? { mode: b.mode, proxy: b.proxy, generatedAt: b.generatedAt, entries: Object.keys(b.speeds).length, tools: b.tools } : null,
@@ -112,10 +146,31 @@ async function main() {
     }
 
     if (args.baseline) {
+        if (!gate.canWrite) {
+            emit({ ok: false, blocked: true, code: 'permission', permission: permissionText, reason: gate.reason }, args.result);
+            process.exitCode = 1;
+            return;
+        }
         const env0 = await detectAll(cfg, { force: true });
-        const env = args.mode && args.mode !== 'auto' ? { ...env0, mode: String(args.mode) } : env0;
+        const forced = clampTransportMode(args.mode && args.mode !== 'auto' ? String(args.mode) : undefined, gate.permission);
+        const env = forced ? { ...env0, mode: forced } : env0;
         const data = await runBaseline({ cfg, env, log: (m) => { if (!args.json) console.error(m); } });
-        emit({ ok: true, mode: data.mode, proxy: data.proxy, generatedAt: data.generatedAt, speeds: data.speeds }, args.result);
+        if (data.blocked) {
+            emit({ ok: false, ...data, permission: permissionText }, args.result);
+            process.exitCode = 1;
+            return;
+        }
+        emit({
+            ok: true,
+            mode: data.mode,
+            proxy: data.proxy,
+            generatedAt: data.generatedAt,
+            speeds: data.speeds,
+            persisted: data.persisted,
+            ...(data.path ? { path: data.path } : {}),
+            ...(data.persistReason ? { persistReason: data.persistReason } : {}),
+            permission: permissionText,
+        }, args.result);
         return;
     }
 
@@ -123,7 +178,7 @@ async function main() {
         const url = typeof args.probe === 'string' ? args.probe : args._[0];
         if (!url) { console.error('usage: dl --probe <url>'); process.exitCode = 2; return; }
         const r = await probeUrl(url, { cfg, refresh: Boolean(args.refresh) });
-        emit({ ok: true, ...r }, args.result);
+        emit({ ok: true, permission: permissionText, ...r }, args.result);
         return;
     }
 
@@ -136,14 +191,14 @@ async function main() {
         dest: args.dest ? String(args.dest) : undefined,
         sha256: args.sha256 ? String(args.sha256) : undefined,
         timeoutMs: args.timeout ? Number(args.timeout) : undefined,
-        mode: args.mode && args.mode !== 'auto' ? String(args.mode) : undefined,
+        mode: clampTransportMode(args.mode && args.mode !== 'auto' ? String(args.mode) : undefined, gate.permission),
         special: args.special ? String(args.special) : undefined,
         refreshBaseline: Boolean(args.refresh),
         mirrors: args.mirrors === false ? false : undefined,
     });
 
     if (args.human) console.log(human(res));
-    else emit(res, args.result);
+    else emit({ permission: permissionText, ...res }, args.result);
     if (!res.ok) process.exitCode = 1;
 }
 
