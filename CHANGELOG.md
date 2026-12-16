@@ -3,6 +3,17 @@
 All notable changes to this project are documented here.
 项目的重要变更记录在此文件；README 只负责介绍，不写更新说明。
 
+## [1.0.3] — 2026-12-16
+
+### Added
+
+- 可选进度上报 `lib/progress.js`：设置环境变量 `DL_PROGRESS_FILE` 后，下载期间把
+  `phase / url / dest / route / via / bytes / total / kbps / ok / error / updatedAt` 写成 JSON 快照
+  （临时文件 + 重命名，读者不会读到半截）；没设置时不写文件、不改变原行为。
+- `download()` 接受 `onProgress(patch)` 回调，覆盖准备、探测、测速基准、择优、下载、校验、完成、失败各阶段。
+- 文件大小监视器每 200 ms 采样 `dest` 与 `dest.part`，为 python / curl / wget / aria2 / iwr / bits
+  与 yt-dlp 等不回调进度的传输栈计算进度与瞬时速度；node 传输栈在收到响应头与数据块时直接上报。
+
 ## [1.0.2] — 2026-12-12
 
 权限以宿主为上限：下载与测速共用一套判定，参数和配置文件都只能收窄。

@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { classify, planRoutes, mirrorCandidates, routeUsable, ROUTES } from './lib/routes.js';
@@ -17,6 +17,7 @@ import {
     normalizePermission, blockedPermission, MODES,
 } from './lib/permission.js';
 import { writeBaseline, runBaseline } from './lib/baseline.js';
+import { createProgressReporter } from './lib/progress.js';
 
 let pass = 0;
 let fail = 0;
@@ -339,7 +340,23 @@ t('CLI --help 可用', () => {
 });
 t('CLI --version 可用', () => {
     const out = cli(['--version']);
-    assert.match(out, /1\.0\.2/);
+    assert.ok(out.includes('1.0.3'), `unexpected version: ${out}`);
+});
+t('progress: 设置 DL_PROGRESS_FILE 才写，patch 合并', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dr-progress-'));
+    const file = join(dir, 'progress.json');
+    const report = createProgressReporter(file, { url: 'https://example.com/a.bin', phase: 'preparing' });
+    report({ phase: 'downloading', bytes: 100, total: 1000, kbps: 12.5 });
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(data.url, 'https://example.com/a.bin');
+    assert.equal(data.phase, 'downloading');
+    assert.equal(data.bytes, 100);
+    assert.equal(data.total, 1000);
+    assert.equal(data.kbps, 12.5);
+    assert.ok(data.startedAt > 0 && data.updatedAt >= data.startedAt);
+    const noop = createProgressReporter('');
+    assert.doesNotThrow(() => noop({ phase: 'done' }));
+    rmSync(dir, { recursive: true, force: true });
 });
 t('CLI 只读会话拒绝下载（不出网）', () => {
     const out = cli(['https://example.com/a.bin', '--dest', join(tmpdir(), 'a.bin')], {

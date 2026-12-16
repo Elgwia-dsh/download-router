@@ -22,10 +22,11 @@ import { resolveConfig, defaultConfig } from '../lib/config.js';
 import { detectAll } from '../lib/detect.js';
 import { download, probeUrl } from '../lib/router.js';
 import { readBaseline, runBaseline } from '../lib/baseline.js';
+import { createProgressReporter } from '../lib/progress.js';
 import { clampTransportMode, describePermission, fromEnv as permissionFromEnv, resolvePermission } from '../lib/permission.js';
 import { ROUTES, SPECIAL_ROUTES, BENCH_TARGETS } from '../lib/routes.js';
 
-export const VERSION = '1.0.2';
+export const VERSION = '1.0.3';
 
 /** 结果写 stdout，或写 --result 指定的文件（插件用它做文件交接）。 */
 function emit(obj, resultFile) {
@@ -195,6 +196,11 @@ async function main() {
         special: args.special ? String(args.special) : undefined,
         refreshBaseline: Boolean(args.refresh),
         mirrors: args.mirrors === false ? false : undefined,
+        onProgress: createProgressReporter(process.env.DL_PROGRESS_FILE || '', {
+            phase: 'preparing',
+            url,
+            dest: args.dest ? String(args.dest) : undefined,
+        }),
     });
 
     if (args.human) console.log(human(res));
