@@ -26,12 +26,13 @@ import { readBaseline, runBaseline } from '../lib/baseline.js';
 import { createProgressReporter } from '../lib/progress.js';
 import { clampTransportMode, describePermission, fromEnv as permissionFromEnv, resolvePermission } from '../lib/permission.js';
 import { ROUTES, SPECIAL_ROUTES, BENCH_TARGETS } from '../lib/routes.js';
+import { redactDeep, redactText } from '../lib/redact.js';
 
 export const VERSION = '1.0.5';
 
 /** 结果写 stdout，或写 --result 指定的文件（插件用它做文件交接）。 */
 function emit(obj, resultFile) {
-    const text = JSON.stringify(obj, null, 2);
+    const text = JSON.stringify(redactDeep(obj), null, 2);
     if (resultFile) { writeFileSync(resultFile, text, 'utf8'); return; }
     console.log(text);
 }
@@ -79,7 +80,7 @@ function human(r) {
         const size = r.bytes >= 1048576 ? (r.bytes / 1048576).toFixed(1) + ' MB' : (r.bytes / 1024).toFixed(1) + ' KB';
         return `ok ${r.path} (${size}, ${r.kbps} KB/s, ${r.route}${r.via && r.via !== 'origin' ? ' via ' + r.via : ''}${r.degraded ? ', degraded' : ''})`;
     }
-    return `FAIL ${r.reason || r.error || 'unknown'}${r.suggestedDest ? ` → ${r.suggestedDest}` : ''}`;
+    return `FAIL ${redactText(String(r.reason || r.error || 'unknown'))}${r.suggestedDest ? ` → ${r.suggestedDest}` : ''}`;
 }
 
 async function main() {

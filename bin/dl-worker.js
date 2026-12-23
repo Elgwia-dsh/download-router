@@ -15,6 +15,7 @@ import { resolveConfig } from '../lib/config.js';
 import { fromEnv as permissionFromEnv } from '../lib/permission.js';
 import { download, cleanupAttemptArtifacts } from '../lib/router.js';
 import { isErrorCode } from '../lib/policy/errors.js';
+import { redactText } from '../lib/redact.js';
 
 const TERMINAL = new Set(['completed', 'failed', 'canceled']);
 function parseArgs(argv) {
@@ -237,7 +238,7 @@ async function run() {
         else if (attempts.some((a) => a.code === 'VERIFICATION_UNAVAILABLE' || a.result === 'sha256 unavailable')) code = 'VERIFICATION_UNAVAILABLE';
         else if (attempts.some((a) => a.code === 'DESTINATION_EXISTS')) code = 'DESTINATION_EXISTS';
     }
-    const err = { code, message: r.error || r.reason || 'download failed', retryable: false };
+    const err = { code, message: redactText(String(r.error || r.reason || 'download failed')), retryable: false };
     writeProgress({ phase: 'failed', ok: false, error: err.message });
     try {
         const patch = { error: err, progress: progressState };
@@ -253,7 +254,7 @@ async function run() {
 
 let outcome;
 try { outcome = await run(); }
-catch (e) { event('worker_error', { message: String(e?.message || e), stack: String(e?.stack || '') }); outcome = { ok: false, error: String(e?.message || e) }; }
+catch (e) { event('worker_error', { message: redactText(String(e?.message || e)), stack: redactText(String(e?.stack || '')) }); outcome = { ok: false, error: redactText(String(e?.message || e)) }; }
 finally { if (heartbeatTimer) clearInterval(heartbeatTimer); }
 if (latest && latest.state === 'completed') { try { unlinkSync(cancelFlag); } catch { /* noop */ } }
 process.exitCode = 0;
