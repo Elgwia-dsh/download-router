@@ -7,13 +7,13 @@
  * download() 流程：正常下载、重定向逐跳跟随、sha256 不匹配清理、截断清理、超时预算。
  */
 import assert from 'node:assert';
-import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { download } from './lib/router.js';
 import { resolveConfig } from './lib/config.js';
+import { startLocalHttpServer } from './test/fixtures/local-http-server.mjs';
 
 const payload = Buffer.from(Array.from({ length: 200 }, (_, i) => (i * 37) % 251));
 const expectedSha = createHash('sha256').update(payload).digest('hex');
@@ -25,57 +25,10 @@ async function t(name, fn) {
     catch (e) { fail++; console.log(`FAIL ${name}\n     ${e?.stack ?? e}`); }
 }
 
-const server = http.createServer((req, res) => {
-    const u = new URL(req.url, 'http://127.0.0.1');
-    const range = req.headers.range;
-    const sendWithRange = (buf) => {
-        if (range) {
-            const m = /^bytes=(\d+)-(\d*)$/.exec(String(range));
-            if (m) {
-                const start = Number(m[1]);
-                const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
-                if (start >= buf.length) {
-                    res.writeHead(416, { 'content-range': `bytes */${buf.length}` });
-                    res.end();
-                    return;
-                }
-                res.writeHead(206, {
-                    'content-length': end - start + 1,
-                    'content-range': `bytes ${start}-${end}/${buf.length}`,
-                    'accept-ranges': 'bytes',
-                });
-                res.end(buf.subarray(start, end + 1));
-                return;
-            }
-        }
-        res.writeHead(200, { 'content-length': buf.length, 'accept-ranges': 'bytes' });
-        res.end(buf);
-    };
+// Shared local-only fixture (127.0.0.1 ephemeral port); same payload and endpoints as before.
+const fixture = await startLocalHttpServer({ payload });
+const base = fixture.base;
 
-    if (u.pathname === '/file') { sendWithRange(payload); return; }
-    if (u.pathname === '/redir') { res.writeHead(302, { location: '/file' }); res.end(); return; }
-    if (u.pathname === '/redir2') { res.writeHead(301, { location: '/redir' }); res.end(); return; }
-    if (u.pathname === '/truncated') {
-        if (range) { sendWithRange(payload); return; }
-        res.writeHead(200, { 'content-length': 1000 });
-        res.write(payload.subarray(0, 100));
-        setTimeout(() => { try { res.destroy(); } catch { /* noop */ } }, 30);
-        return;
-    }
-    if (u.pathname === '/stall') {
-        if (range) { sendWithRange(payload); return; }
-        res.writeHead(200, { 'content-length': 1000 });
-        res.write(payload.subarray(0, 10));
-        // 不结束响应：由客户端超时预算兜底
-        return;
-    }
-    res.writeHead(404);
-    res.end('not found');
-});
-
-await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-const port = server.address().port;
-const base = `http://127.0.0.1:${port}`;
 
 const root = mkdtempSync(join(tmpdir(), 'dr-e2e-'));
 const ws = join(root, 'ws');
@@ -171,7 +124,7 @@ try {
         assert.equal(existsSync(`${dest}.part`), false);
     });
 } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await fixture.close();
     rmSync(root, { recursive: true, force: true });
 }
 

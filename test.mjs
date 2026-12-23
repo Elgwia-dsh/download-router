@@ -5,10 +5,11 @@
  *   node test.mjs --live   额外跑一次 status 与 1 MB 探测（需要网络）
  */
 import assert from 'node:assert';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { classify, planRoutes, mirrorCandidates, routeUsable, ROUTES } from './lib/routes.js';
 import { resolveConfig, defaultConfig } from './lib/config.js';
 import { validateTarget, validateRedirect, validateDest, checkDownload } from './lib/guard.js';
@@ -25,13 +26,10 @@ import { parseArgs } from './bin/dl.js';
 
 let pass = 0;
 let fail = 0;
-let skip = 0;
 const pending = [];
-class Skipped extends Error {}
 function t(name, fn) {
     try { fn(); pass++; console.log(`ok   ${name}`); }
     catch (e) {
-        if (e instanceof Skipped) { skip++; console.log(`skip ${name}（${e.message}）`); return; }
         fail++; console.log(`FAIL ${name}\n     ${e?.message ?? e}`);
     }
 }
@@ -41,19 +39,41 @@ function at(name, fn) {
 
 /**
  * 起一个 CLI 子进程拿输出。
- * 受限沙箱里子进程不允许开命名管道（EPERM），这种情况记为 skip，不算失败。
+ * 不使用 stdout/stderr 管道（受限沙箱不允许命名管道）：JSON 命令用 --result 临时文件，
+ * help/version 把 stdout 重定向到临时文件。所有调用都真实执行，失败即断言失败，不再 skip。
  */
 function cli(args, env) {
+    const dir = mkdtempSync(join(tmpdir(), 'dr-cli-'));
+    const resultFile = join(dir, 'result.json');
+    const outFile = join(dir, 'stdout.txt');
+    const errFile = join(dir, 'stderr.txt');
+    const needsResult = !args.includes('--help') && !args.includes('-h') && !args.includes('--version');
+    const finalArgs = needsResult ? [...args, '--result', resultFile] : [...args];
+    let outFd;
+    let errFd;
     try {
-        return execFileSync(process.execPath, ['bin/dl.js', ...args], {
-            encoding: 'utf8',
+        outFd = openSync(outFile, 'w');
+        errFd = openSync(errFile, 'w');
+        const res = spawnSync(process.execPath, ['bin/dl.js', ...finalArgs], {
+            cwd: fileURLToPath(new URL('.', import.meta.url)),
+            stdio: ['ignore', outFd, errFd],
             timeout: 180000,
             env: { ...process.env, ...(env ?? {}) },
         });
-    } catch (e) {
-        if (e?.code === 'EPERM') throw new Skipped('沙箱子进程不允许管道');
-        if (typeof e?.stdout === 'string' && e.stdout.trim()) return e.stdout; // 退出码 1 + JSON 输出
-        throw e;
+        closeSync(outFd); outFd = undefined;
+        closeSync(errFd); errFd = undefined;
+        if (res.error) throw res.error;
+        const text = needsResult && existsSync(resultFile) ? readFileSync(resultFile, 'utf8') : readFileSync(outFile, 'utf8');
+        if (!text.trim()) {
+            const err = readFileSync(errFile, 'utf8');
+            throw new Error(`CLI produced no output (status ${res.status}): ${err.trim()}`);
+        }
+        if (res.status !== 0 && !needsResult) throw new Error(`CLI exited ${res.status}: ${readFileSync(errFile, 'utf8').trim()}`);
+        return text;
+    } finally {
+        if (outFd !== undefined) { try { closeSync(outFd); } catch { /* noop */ } }
+        if (errFd !== undefined) { try { closeSync(errFd); } catch { /* noop */ } }
+        rmSync(dir, { recursive: true, force: true });
     }
 }
 

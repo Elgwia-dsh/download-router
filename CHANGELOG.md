@@ -3,6 +3,20 @@
 All notable changes to this project are documented here.
 项目的重要变更记录在此文件；README 只负责介绍，不写更新说明。
 
+## [Unreleased] — Phase 0（2026-12-24）
+
+### Added
+
+- **Phase 0 设计冻结文档**：`docs/ARCHITECTURE.md`、`docs/TASK-LIFECYCLE.md`、`docs/API-CONTRACT.md`、`docs/PREDICTION-ENGINE.md`。
+- **五个 Policy 纯函数模块**（零 I/O/网络/真实时钟依赖）：`lib/policy/errors.js`、`lib/policy/conflict.js`、`lib/policy/checksum.js`、`lib/policy/idempotency.js`、`lib/policy/timeouts.js`。
+- **TaskStore 七方法接口定义**（仅常量/JSDoc/`assertTaskStoreShape`，不含生产实现）：`lib/task/task-store.js`。
+- **Phase 0 测试与夹具**：T01–T06（`test/policy-conflict.mjs`、`test/policy-checksum.mjs`、`test/policy-idempotency.mjs`、`test/policy-timeouts.mjs`、`test/task-store-contract.mjs`、`test/local-fixture.mjs`）及 `test/fixtures/memory-task-store.mjs`、`test/fixtures/local-http-server.mjs`。`task-store-contract.mjs` 导出可复用 `runTaskStoreContract`；Phase 1 生产 FileTaskStore 必须不改断言通过同一套 C01–C14，并另行通过真实并发/跨进程/崩溃恢复专项测试。
+
+### Changed
+
+- **测试地基**：`test.mjs` 的 CLI 调用改用 `--result` 临时文件（help/version 将 stdout 重定向到临时文件），移除受限沙箱 EPERM 管道 skip；`test-e2e.mjs` 复用 `test/fixtures/local-http-server.mjs`。原有断言未削弱。
+- `package.json` 的 `test` 脚本串联原有测试与 Phase 0 新测试；依赖、`exports`、`engines` 未变（仍 Node >=18、零依赖）。
+- 生产运行时代码（`lib/router.js`、`transport.js`、`special.js`、`guard.js`、`permission.js`、`config.js`、`bin/dl.js`、`lib/index.js`）未修改；未实现 TaskService/Worker/FileTaskStore/EWMA/新 MCP 工具。
 ## [1.0.5] — 2026-12-23
 
 ### Fixed

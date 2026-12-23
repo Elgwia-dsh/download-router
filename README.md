@@ -260,6 +260,10 @@ node test-e2e.mjs      # local HTTP end-to-end (no network)
 node test.mjs --live   # plus one environment check and one 1 MB probe
 ```
 
+## Design docs
+
+The Phase 0 design freeze is in [`docs/`](docs/): `ARCHITECTURE.md`, `TASK-LIFECYCLE.md`, `API-CONTRACT.md`, `PREDICTION-ENGINE.md`. Phase 0 adds pure policy modules, a TaskStore interface definition, and a test-only `MemoryTaskStore` fixture; production TaskService, FileTaskStore and Worker are not implemented yet.
+
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).

@@ -48,7 +48,7 @@
   "scripts": {
     "status": "node bin/dl.js --status",
     "baseline": "node bin/dl.js --baseline",
-    "test": "node test.mjs && node test-e2e.mjs",
+    "test": "node test.mjs && node test-e2e.mjs && node test/policy-conflict.mjs && node test/policy-checksum.mjs && node test/policy-idempotency.mjs && node test/policy-timeouts.mjs && node test/task-store-contract.mjs && node test/local-fixture.mjs",
     "test:live": "node test.mjs --live"
   }
 }

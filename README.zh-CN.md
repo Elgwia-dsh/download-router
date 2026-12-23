@@ -258,6 +258,10 @@ node test-e2e.mjs      # 本地 HTTP 端到端（不联网）
 node test.mjs --live   # 再加一次环境检查和 1 MB 测速
 ```
 
+## 设计文档
+
+Phase 0 设计冻结稿在 [`docs/`](docs/)：`ARCHITECTURE.md`、`TASK-LIFECYCLE.md`、`API-CONTRACT.md`、`PREDICTION-ENGINE.md`。Phase 0 只新增纯策略模块、TaskStore 接口定义与测试专用 `MemoryTaskStore` 夹具；生产 TaskService、FileTaskStore、Worker 尚未实现。
+
 ## 更新日志
 
 见 [CHANGELOG.md](CHANGELOG.md)。
