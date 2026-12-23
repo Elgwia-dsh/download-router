@@ -1,7 +1,7 @@
 # TASK-LIFECYCLE — 任务生命周期、幂等、冲突与恢复设计（Phase 0 冻结稿）
 
 > 版本：Phase 0 设计冻结稿（2026-12-24）  
-> 状态：**已冻结（2026-12-24 舰长确认开工），Phase 0 已按本稿实现纯策略/接口/测试；生产 TaskService/FileTaskStore/Worker 尚未实现**。  
+> 状态：**已冻结并完成 D1–D6 修订（2026-12-24）；Phase 0 已按本稿实现纯策略/接口/测试；生产 TaskService/FileTaskStore/Worker 尚未实现**。
 > 配套：`ARCHITECTURE.md` / `API-CONTRACT.md` / `PREDICTION-ENGINE.md`。本文已纳入 R1–R8 及舰长第 1–8 条补充规则。
 
 ## 1. 术语与不变量
@@ -86,7 +86,7 @@ idempotencyKey = (sessionId, urlCanonical, destCanonical)
 - queued/inspecting/probing/running/verifying（active 执行态）同键：参数兼容 → 复用同一 `taskId`（按本次 `executionMode/waitBudgetMs` 等待/返回 accepted）；不一致 → `TASK_PARAMETER_CONFLICT`（携带 `taskId` 与差异字段），不新建第二任务、不修改原任务、不忽略新参数；
 - **recovering** 同键：兼容 → `await_recovery`（返回既有 `taskId`，status recovering；可等待/查询）；不一致 → `TASK_PARAMETER_CONFLICT`；绝不新建第二任务；force true → `reject` + `TASK_ALREADY_ACTIVE`；
 - **interrupted（尚未恢复）** 同键：兼容 → `await_recovery`（返回既有 `taskId`，status interrupted；TaskService 触发/加入恢复流程，不新建任务）；不一致 → `TASK_PARAMETER_CONFLICT`；force true → `reject` + `TASK_RECOVERY_PENDING`；绝不新建第二任务；
-- completed 同键：参数兼容、TTL 内、未 `force`、`refreshBaseline` 兼容（非 true）、复用条件通过 → 复用原 `taskId` 与结果；不满足 → 不复用；若创建新任务受 `onConflict` 约束（默认 fail 提示已存在及建议）；
+- completed 同键：常规快速复用需参数兼容、TTL 内、未 `force`、`refreshBaseline` 兼容（非 true）、复用条件通过 → 复用原 `taskId` 与结果；不满足 → 不复用；若创建新任务受 `onConflict` 约束（默认 fail 提示已存在及建议）。**`reverify:true` 例外（D1）：只重新校验已有文件，不受复用 TTL/复用关闭阻止，绝不得因 TTL 过期变成新任务/重新下载；`force:true` 或 `refreshBaseline:true` 与 `reverify:true` 同时出现 → `CONFLICTING_PARAMS` 拒绝；参数不兼容 → `TASK_PARAMETER_CONFLICT`（param_conflict），不新建任务（详见 `4.2/`5.3）。**
 - failed/canceled（终态）：原 key/claim 占用已释放 → 新建任务；
 - 并发：TaskStore `create` 对全部 `non-terminal` 做原子唯一约束（含 interrupted/recovering）+ 单写者队列；N 并发相同请求仅一个任务成功创建，其余看到非终态任务后复用/进入恢复/冲突；不可出现两个执行器写同一目标；
 - 旧 `tasks.json`（缺 session/key）仅历史展示，不参与复用；旧数据不删除。
@@ -133,6 +133,7 @@ idempotencyKey = (sessionId, urlCanonical, destCanonical)
   - 校验期间文件变化：见上，`ARTIFACT_CHANGED_DURING_VERIFICATION`，不返回 verified，不覆盖文件、不下载；
   - 无法可靠确认未变化/身份不可得：`ARTIFACT_IDENTITY_UNAVAILABLE`（status unverified，fail closed，不 verified）；无法读取/计算失败：`VERIFICATION_UNAVAILABLE`，不成功；
 - `reverify` 不改 `timeoutMs`/`onConflict` 等任务参数；只更新观测与事件；复用有效期 TTL 不因 reverify 自动延长（除非另行定义，本阶段不延长）。
+- **与 completed 复用 TTL 的关系（D1）**：`reverify:true` 只重新校验已经存在的最终文件，**不因复用 TTL 过期、`reuseCompleted:false` 或 `completedAt` 缺失而转为新任务或重新下载**；TTL 只限制快速复用，绝不阻断或改变 reverify。`reverify` 不删除/覆盖文件，也不延长 TTL。`reverify:true` 与 `force:true` 或 `refreshBaseline:true` 同时出现属于控制参数冲突，返回 `CONFLICTING_PARAMS`，不得转为下载/新任务。
 
 ## 5. completed 复用：文件身份、校验结果与 TTL（R5/R6 + 补充规则 3/4/7）
 
@@ -162,10 +163,10 @@ idempotencyKey = (sessionId, urlCanonical, destCanonical)
 
 ### 5.3 completed 复用判定顺序（TaskStore 单写者锁内；仅快照输入由上层取）
 
-1. 状态 `completed`、TTL 未过期、未 `force`、`refreshBaseline` 兼容且非 true、内容参数（url/dest/special/checksum/mirrors）兼容；
+1. 状态 `completed` 且内容参数（url/dest/special/checksum/mirrors）兼容。**若 `reverify:true`（D1）：TTL/复用开关、已存校验状态与历史身份 mismatch 均不得把请求转为新建/下载；`force:true` 或 `refreshBaseline:true` 同时出现 → `CONFLICTING_PARAMS` 拒绝；参数不兼容 → `TASK_PARAMETER_CONFLICT`；其余直接走第 4.2 节（reverify 候选，`evaluateCompletedReuse` 返回 `requiresReverify:true`）；TTL 不阻断、不延长。以下第 2–6 步仅适用于非 reverify 的快速复用。**
 2. 读取当前文件观测：不存在/非常规/符号链接 → 不复用（`ARTIFACT_MISSING`/`ARTIFACT_NOT_REGULAR`；绝不因此把历史 completed 当有效文件返回成功）；
-3. 若 `reverify:true` → 走第 4.2 节（不下载）；
-4. 否则快速身份检查：三项全匹配且 reliable → `identityCheck=match`；否则不得复用（mismatch/unavailable 均不通过；不可退化为仅 size/mtime 匹配）；
+3. TTL 未过期（默认 30 天可配；`<=0` 或 `reuseCompleted:false` 关闭快速复用）、未 `force`、`refreshBaseline` 非 true；否则不复用/按新任务处理（TTL 仅影响快速复用，不删文件）；
+4. 快速身份检查：三项全匹配且 reliable → `identityCheck=match`；否则不得复用（mismatch/unavailable 均不通过；不可退化为仅 size/mtime 匹配）；
 5. 校验要求兼容（见下）：请求的 `checksum/verify` 要求未被原任务校验记录满足 → 不复用（`REUSE_VERIFY_REQUIRED`；可提示显式 `reverify:true` 或新任务）；
 6. 全部通过 → 复用原 `taskId` 与结果（`reused:true`，`reuse` 详情；不重新下载）；否则不复用，按规则新建任务（受冲突策略约束）。
 
@@ -173,7 +174,7 @@ idempotencyKey = (sessionId, urlCanonical, destCanonical)
 - 原任务 `verification.status="verified"` 且 algo/expected 与当前请求规范化后一致 → 可满足请求的校验要求（`verify:"on-demand"` 与请求带同 checksum；或请求无 checksum 时原校验记录如实保留，不影响复用）；
 - 请求要求 checksum/verify 而原记录 `not_requested/computed/unverified/size_only` 或 algo/expected 不同 → 不满足（不复用，除非 `reverify:true` 显式重验且预期合法一致）；不能因为身份一致就忽略；
 - 原任务有校验记录而新请求无校验要求：复用可保留原 `verification` 状态展示，但不得把原 `computed` 当 `verified`；
-- 只有可信预期（request/upstream_official）的比对才可为 `verified`。
+- 只有可信预期（request/upstream_official）的比对才可为 `verified`。请求要求 `verify:"always"` 且无 checksum 时，已存 `computed`/`not_requested`/`unverified`/`size_only` 均不满足快速复用要求，必须为可信来源且 matched 的 `verified` 记录；否则不复用（需 `reverify:true` 或新任务）。
 
 ## 6. 冲突策略流水线（R1/R3/R4 + 补充规则 1）
 
@@ -252,8 +253,8 @@ idempotencyKey = (sessionId, urlCanonical, destCanonical)
 - Worker 仅同宿主（D3）；TaskStore `update` 以 CAS 原子领取：`expectedVersion` + `expectedStates:["queued"]`，patch 写入 `state:"inspecting"` 与 `owner/lease`；只有成功者执行。lease 包含 `workerId/pid/host/leaseUntil/heartbeatAt`；心跳定期用 `update` 续期（`leaseOwner` 必须匹配，否则 `LEASE_OWNED_BY_OTHER`）。
 - 心跳间隔/租约 TTL 可配置（初始建议如 TTL 15s/心跳 5s，需压测校准；Phase 1 实现）；过期判定基于注入时钟/ISO 时间，不依赖墙钟漂移假设。
 - 恢复扫描（启动/定期）：
-  1. 扫描 `tasks/*/state.json` 非终态；有有效未过期 lease 且 Worker 可确认存活 → 不接管；
-  2. lease 过期/宿主进程消失 → 原子转 `interrupted` → `recovering`（先取得任务所有权；单恢复者）；
+  1. 扫描 `tasks/*/state.json` 非终态；**`queued`（从未持有 Worker/无部分工作，由调度器重新入队）与 `recovering`（已在恢复中，重复 recover 幂等）直接跳过（skipped）**；有有效未过期 lease 且 Worker 可确认存活 → 不接管（skipped）；
+  2. `inspecting/probing/running/verifying` 中 lease 过期/缺失 owner，以及 `interrupted` 且无有效 lease 的任务 → 在单个原子受控恢复操作中转入 `recovering`（语义等价于 interrupted→recovering；普通 update 仍须遵守迁移表，不得跳过 interrupted）；先取得任务所有权、单恢复者；本次迁移任务同时列入 `interrupted` 与 `recoverable` 返回；
   3. 校验暂存文件/最终路径/资源身份（ETag/Last-Modified/Content-Length/Content-Range 一致性）；可安全续传 → `running` 续跑同一 `taskId`（不重下、不改路径/claim）；不可安全续传 → `queued` 安全重头（同 taskId，新 attempt，记录原因）或 `failed`；绝不把不一致字节拼接；恢复失败明确 `failed`，不得假报 running/completed；
   4. 已完成发布但未写终态 → 依据 `finalPath`/暂存/结果校验补齐 `completed`（幂等，不重复下载）；外部文件已存在/身份不符 → 不覆盖，按状态处理；
   5. 并发恢复/重复 `recover` 幂等（CAS）；损坏状态文件隔离 `corrupt` 并保留副本，不静默成功；
@@ -265,7 +266,7 @@ idempotencyKey = (sessionId, urlCanonical, destCanonical)
 ## 11. 清理、保留期与数据
 
 - `cleanup` 只清理超过 retention 的终态任务记录/事件/任务暂存目录；不清理活跃任务；**不删除用户下载的最终文件**；completed 复用 TTL（默认 30 天）与任务记录 retention 独立配置（默认均 30 天）。
-- TTL 过期仅使 completed 不可复用（按新任务处理），不删文件、不自动改用户文件；记录清理后同 key 请求变为新任务；旧 `tasks.json`/`history.jsonl`/`baseline.*.json` 只读兼容，不删除；`shards` 等无效键保留 deprecated（D7）。
+- TTL 过期仅使 completed 不可**快速复用**（普通新请求按新任务处理），**绝不阻断或改写 `reverify:true`**（reverify 只重验现有文件，不下载/不新建）；不删文件、不自动改用户文件；记录清理后同 key 请求变为新任务；旧 `tasks.json`/`history.jsonl`/`baseline.*.json` 只读兼容，不删除；`shards` 等无效键保留 deprecated（D7）。
 - 发布后崩溃一致性、暂存目录归属、`finalPath` 固定、重试路径一致性等详见第 6、10 节。
 
 ## 12. Phase 0 验证 vs Phase 1 生产验证（补充规则 8 + 冻结规则 4）

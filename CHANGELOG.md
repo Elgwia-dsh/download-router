@@ -17,6 +17,14 @@ All notable changes to this project are documented here.
 - **测试地基**：`test.mjs` 的 CLI 调用改用 `--result` 临时文件（help/version 将 stdout 重定向到临时文件），移除受限沙箱 EPERM 管道 skip；`test-e2e.mjs` 复用 `test/fixtures/local-http-server.mjs`。原有断言未削弱。
 - `package.json` 的 `test` 脚本串联原有测试与 Phase 0 新测试；依赖、`exports`、`engines` 未变（仍 Node >=18、零依赖）。
 - 生产运行时代码（`lib/router.js`、`transport.js`、`special.js`、`guard.js`、`permission.js`、`config.js`、`bin/dl.js`、`lib/index.js`）未修改；未实现 TaskService/Worker/FileTaskStore/EWMA/新 MCP 工具。
+### Fixed — D1–D6 修订与验收问题修复（2026-12-24）
+
+- **D1 reverify 与 completed TTL 解耦**：TTL/复用关闭/completedAt 缺失不再阻断或改写 `reverify:true`；`decideReuse` 对 completed+reverify 即使 TTL 过期也返回 `reuse_completed`（reason `reverify_candidate`），`evaluateCompletedReuse` 返回 `eligible:false, requiresReverify:true`；`force`/`refreshBaseline` 与 reverify 冲突返回 `CONFLICTING_PARAMS`，参数不兼容返回 `TASK_PARAMETER_CONFLICT`，绝不转新建/下载。
+- **Policy 偏差修复**：`canonicalizeUrl` 从原始输入保留 path/query（点段、重复斜杠、编码不再被 WHATWG URL 改写）；`evaluateCompletedReuse` 在 `verify:'always'` 时仅接受可信且匹配的 `verified` 记录，拒绝 `computed/not_requested/unverified/size_only`（含空 `actual`）。
+- **D3 配置 schema 统一**：预测相关配置统一到 `config.prediction.*`（`syncMaxSeconds`/`asyncMinSeconds`/`minConfidenceForSync`/`safetyMarginSeconds`，默认 15/45/0.7/0 秒；`safetyMarginSeconds` 换算毫秒向上取整）；移除旧 `safetyMarginMs` 读取。
+- **D6 waitBudgetMs=0 边界**：`sync` 保持 `decision:'wait', effectiveWaitBudgetMs:0`（上层等待 0ms 返回 accepted；不取消任务）；`auto` 在预算 0 时直接 `decision:'background', reason:'zero_wait_budget'`。
+- **D2/D4/D5 文档与契约同步**：`recover` 跳过 queued/recovering，执行态缺失 lease 也纳入接管（原子等价于 interrupted→recovering）；终态更新白名单统一为 `artifact/verification/result`；`errors.js` 注册 39 个错误码并在冻结文档补齐 `TASK_NOT_FOUND`/`TASK_NOT_TERMINAL`。
+- **测试补强**：T03 增加 URL 原始 path、reverify/TTL/force 冲突、verify always computed 反例；T04 增加零预算与统一配置测试；T05 C09 补 queued/recovering 跳过、缺失 lease 执行态、canceled 释放，C12 补真实并发 heartbeat+recover、delete+cleanup+list，C13 断言 `Error` 实例；T06 夹具 ETag/Last-Modified 可配置并自检。
 ## [1.0.5] — 2026-12-23
 
 ### Fixed

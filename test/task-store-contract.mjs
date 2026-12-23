@@ -46,7 +46,8 @@ async function expectReject(promise, codeOrCodes, label) {
     let err = null;
     try { await promise; } catch (e) { err = e; }
     assert.ok(err, (label || 'operation') + ': expected rejection');
-    assert.equal(typeof err.message, 'string', (label || 'operation') + ': rejection must be Error-like');
+    assert.ok(err instanceof Error, (label || 'operation') + ': rejection must be an Error instance');
+    assert.equal(typeof err.message, 'string', (label || 'operation') + ': rejection must have an Error message');
     assert.equal(isErrorCode(err.code), true, (label || 'operation') + ': unregistered error code ' + String(err.code));
     const codes = Array.isArray(codeOrCodes) ? codeOrCodes : [codeOrCodes];
     assert.ok(codes.includes(err.code), (label || 'operation') + ': expected ' + codes.join('/') + ', got ' + err.code + ' (' + err.message + ')');
@@ -471,6 +472,14 @@ export async function runTaskStoreContract({ storeFactory, tmpDir, hooks = {}, l
             await expectReject(empty.recover({}), 'INVALID_ARGUMENT');
             await expectReject(empty.recover({ now: 'x' }), 'INVALID_ARGUMENT');
 
+            // queued tasks are skipped by recover (waiting for scheduler re-enqueue; no partial work to recover)
+            const { store: sQueued } = await fresh();
+            const queuedTask = await sQueued.create(makeRecord({ taskId: 'queued-skip', idempotencyKey: 'queued-key', destinationClaim: '/work/queued.bin' }));
+            const queuedRes = await sQueued.recover({ now: NOW + 100000 });
+            assert.deepEqual(queuedRes.recoverable, []);
+            assert.ok(queuedRes.skipped.includes(queuedTask.taskId));
+            assert.equal((await sQueued.get(queuedTask.taskId)).state, 'queued');
+
             // valid lease -> skipped, unchanged owner/state/version
             const { store, clock } = await fresh();
             const rec = await store.create(makeRecord({ idempotencyKey: 'rec-key', destinationClaim: '/work/rec.bin' }));
@@ -486,7 +495,7 @@ export async function runTaskStoreContract({ storeFactory, tmpDir, hooks = {}, l
             // expired lease -> interrupted/recovering via recover; old owner cannot write
             const expiredRes = await store.recover({ now: NOW + 6000 });
             assert.deepEqual(expiredRes.recoverable, [rec.taskId]);
-            assert.ok(expiredRes.interrupted.includes(rec.taskId));
+            assert.deepEqual(expiredRes.interrupted, [rec.taskId]);
             const recovering = await store.get(rec.taskId);
             assert.equal(recovering.state, 'recovering');
             assert.equal(recovering.lease, null);
@@ -537,6 +546,23 @@ export async function runTaskStoreContract({ storeFactory, tmpDir, hooks = {}, l
             const afterInt = await sInt.get(intr.taskId);
             assert.equal(afterInt.state, 'recovering');
             await expectReject(sInt.create(makeRecord({ idempotencyKey: 'int-key', destinationClaim: '/work/int-other.bin' })), 'DUPLICATE_ACTIVE_KEY');
+            // Recovery failure to canceled (another terminal state) releases occupancy
+            const canceledAfterRecover = await sInt.update(intr.taskId, { state: 'canceled' }, { expectedVersion: afterInt.version, expectedStates: ['recovering'] });
+            assert.equal(canceledAfterRecover.state, 'canceled');
+            const canceledReplacement = await sInt.create(makeRecord({ taskId: 'int-canceled-replacement', idempotencyKey: 'int-key', destinationClaim: '/work/int.bin' }));
+            assert.equal(canceledReplacement.state, 'queued');
+
+            // executing state with a missing lease (inspecting, never claimed) is also recovered
+            const { store: sNoLease } = await fresh();
+            const noLease = await seedState(sNoLease, 'inspecting', { taskId: 'no-lease-inspecting', idempotencyKey: 'nl-key', destinationClaim: '/work/nl.bin' });
+            assert.equal(noLease.lease, null);
+            const noLeaseRes = await sNoLease.recover({ now: NOW + 1000 });
+            assert.ok(noLeaseRes.interrupted.includes('no-lease-inspecting'));
+            assert.ok(noLeaseRes.recoverable.includes('no-lease-inspecting'));
+            const noLeaseAfter = await sNoLease.get('no-lease-inspecting');
+            assert.equal(noLeaseAfter.state, 'recovering');
+            assert.equal(noLeaseAfter.lease, null);
+            await expectReject(sNoLease.create(makeRecord({ idempotencyKey: 'nl-key', destinationClaim: '/work/nl-other.bin' })), 'DUPLICATE_ACTIVE_KEY');
 
             // Terminal tasks untouched
             const { store: sTerm } = await fresh();
@@ -705,6 +731,70 @@ export async function runTaskStoreContract({ storeFactory, tmpDir, hooks = {}, l
             assert.equal(keepAfter.state, 'completed');
             assert.equal(keepAfter.taskId, 'cc-keep');
             assert.equal((await s3.get('cc-old')).state, 'completed');
+
+            // Concurrent heartbeat + recover: either heartbeat extends the lease and recover skips,
+            // or recover takes over and the old owner's heartbeat is rejected. Never two owners.
+            const { store: sHB } = await fresh();
+            const hbRec = await sHB.create(makeRecord({ taskId: 'hb-race', idempotencyKey: 'hb-key', destinationClaim: '/work/hb.bin' }));
+            const hbClaimed = await claimQueued(sHB, hbRec, 'worker-1', NOW + 5000);
+            const hbResults = await Promise.allSettled([
+                sHB.update('hb-race', {
+                    lease: { workerId: 'worker-1', pid: 1000, host: 'host-a', leaseUntil: NOW + 12000, heartbeatAt: NOW + 6000 }
+                }, { expectedVersion: hbClaimed.version, expectedStates: ['inspecting'], leaseOwner: 'worker-1' }),
+                sHB.recover({ now: NOW + 6000 })
+            ]);
+            const hbUpdate = hbResults[0];
+            const hbRecover = hbResults[1];
+            assert.equal(hbRecover.status, 'fulfilled');
+            const hbAfter = await sHB.get('hb-race');
+            if (hbRecover.value.recoverable.includes('hb-race')) {
+                assert.equal(hbAfter.state, 'recovering');
+                assert.equal(hbAfter.lease, null);
+                assert.equal(hbUpdate.status, 'rejected');
+                assert.ok(['STALE_VERSION', 'LEASE_OWNED_BY_OTHER', 'LEASE_EXPIRED'].includes(hbUpdate.reason.code));
+            } else {
+                assert.ok(hbRecover.value.skipped.includes('hb-race'));
+                assert.equal(hbAfter.state, 'inspecting');
+                assert.equal(hbAfter.lease.workerId, 'worker-1');
+                assert.equal(hbAfter.lease.leaseUntil, NOW + 12000);
+                assert.equal(hbUpdate.status, 'fulfilled');
+            }
+
+            // Concurrent delete + mutating cleanup + list/get: old task is removed exactly once,
+            // delete either succeeds or sees TASK_NOT_FOUND, active task and full records are intact.
+            const { store: s4, clock: clock4 } = await fresh();
+            const raceOld = await seedState(s4, 'completed', { taskId: 'race-old', idempotencyKey: 'race-old-key', destinationClaim: '/work/race-old.bin' });
+            await s4.create(makeRecord({ taskId: 'race-active', idempotencyKey: 'race-active-key', destinationClaim: '/work/race-active.bin' }));
+            clock4.now = NOW + 40 * DAY;
+            const raceOps = await Promise.allSettled([
+                s4.cleanup({ now: NOW + 40 * DAY, retentionDays: 30 }),
+                s4.delete('race-old', { expectedVersion: raceOld.version }),
+                s4.list({ sessionId: 's1' }),
+                s4.get('race-active')
+            ]);
+            assert.equal(raceOps[0].status, 'fulfilled');
+            const raceCleanup = raceOps[0].value;
+            const raceDelete = raceOps[1];
+            const removedByCleanup = raceCleanup.removedTasks.includes('race-old');
+            const removedByDelete = raceDelete.status === 'fulfilled';
+            assert.equal(removedByCleanup !== removedByDelete, true, 'exactly one of cleanup/delete removes race-old');
+            if (!removedByDelete) {
+                assert.equal(raceDelete.status, 'rejected');
+                assert.equal(raceDelete.reason.code, 'TASK_NOT_FOUND');
+            }
+            assert.equal(await s4.get('race-old'), null);
+            assert.equal(raceOps[2].status, 'fulfilled');
+            for (const item of raceOps[2].value.items) {
+                assert.equal(typeof item.taskId, 'string');
+                assert.equal(typeof item.state, 'string');
+                assert.equal(typeof item.version, 'number');
+                assert.ok(item.params && item.artifact && item.verification);
+            }
+            assert.equal(raceOps[3].status, 'fulfilled');
+            assert.equal(raceOps[3].value.taskId, 'race-active');
+            assert.equal((await s4.get('race-active')).taskId, 'race-active');
+            const raceReplacement = await s4.create(makeRecord({ taskId: 'race-replacement', idempotencyKey: 'race-old-key', destinationClaim: '/work/race-old.bin' }));
+            assert.equal(raceReplacement.taskId, 'race-replacement');
         });
 
         // ---------------- C13 ----------------

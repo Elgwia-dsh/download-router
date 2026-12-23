@@ -20,7 +20,10 @@ function expectCode(res, code) {
 
 t('T01 errors: registry/makeError/isErrorCode', () => {
     assert.equal(Object.isFrozen(ERROR_CODES), true);
+    assert.equal(Object.keys(ERROR_CODES).length, 39);
     assert.equal(isErrorCode('DESTINATION_EXISTS'), true);
+    assert.equal(isErrorCode('TASK_NOT_FOUND'), true);
+    assert.equal(isErrorCode('TASK_NOT_TERMINAL'), true);
     assert.equal(isErrorCode('TASK_RECOVERY_PENDING'), true);
     assert.equal(isErrorCode('NOT_A_REAL_CODE'), false);
     const e = makeError('DESTINATION_EXISTS', 'exists', { a: 1 });

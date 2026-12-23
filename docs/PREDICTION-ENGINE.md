@@ -1,7 +1,7 @@
 # PREDICTION-ENGINE — 下载耗时预测与同步/异步分流设计（Phase 0 冻结稿）
 
 > 版本：Phase 0 设计冻结稿（2026-12-24）  
-> 状态：**已冻结（2026-12-24 舰长确认开工）；仅设计文档，Phase 0 不实现任何预测/EWMA/调度代码**。  
+> 状态：**已冻结并完成 D1–D6 修订（2026-12-24）；仅设计文档，Phase 0 不实现任何预测/EWMA/调度代码**。
 > 配套：`ARCHITECTURE.md` / `TASK-LIFECYCLE.md` / `API-CONTRACT.md`。  
 > 实施边界（R8）：Phase 0 只冻结模型、接口与配置契约；预测引擎的具体实现（含 EWMA/评分/熔断/动态换线）安排在 Phase 2 性能阶段逐步落地，Phase 1 只使用最保守的占位/基础策略（无足够数据时默认 background 或由等待预算决定），不得提前增加 Phase 0 复杂度。
 
@@ -73,13 +73,13 @@ confidence = f(sampleCount, speedCV, totalKnown, recentSwitches, sourceType, age
 
 | 预计总耗时 T_total（秒） | 初始策略（auto） |
 | --- | --- |
-| 0–15（`syncMaxSeconds` 默认 15） | 倾向同步：需 `confidence ≥ minConfidence` 且 `waitBudgetMs` 覆盖 `T_total + 安全余量` |
-| 15–45（`asyncMinSeconds` 默认 45） | 弹性：置信度高且等待预算覆盖→sync；否则 background |
+| 0–15（`config.prediction.syncMaxSeconds` 默认 15） | 倾向同步：需 `confidence ≥ config.prediction.minConfidenceForSync` 且 `waitBudgetMs` 覆盖 `T_total + config.prediction.safetyMarginSeconds` |
+| 15–45（`config.prediction.asyncMinSeconds` 默认 45） | 弹性：置信度高且等待预算覆盖→sync；否则 background |
 | >45 | 倾向后台（返回 accepted + task_id） |
 | 无法可靠预测（total 未知/样本不足/置信度低） | 先做短探测（在等待预算/任务超时内）；仍不确定 → background |
 
-- 阈值/最小置信度/安全余量全部配置化，不硬编码；“预计时间短但置信度低 → 倾向后台”，“预计时间接近阈值 → 结合剩余等待预算”。
-- 用户明确 `sync`：在 `waitBudgetMs` 内等待，预算到期自动返回 `accepted` + 同一 `task_id`（任务继续，不重下）；`background` 立即 accepted；`auto` 用上表/接口实现。
+- 阈值/最小置信度/安全余量全部配置化，不硬编码；**D3 统一配置 schema：全部预测相关配置位于 `config.prediction.*`**（`syncMaxSeconds`、`asyncMinSeconds`、`minConfidenceForSync`、`safetyMarginSeconds` 等），`waitBudgetMs`/`timeoutMs`/`limits`/`clampWaitBudget` 保持在顶层；“预计时间短但置信度低 → 倾向后台”，“预计时间接近阈值 → 结合剩余等待预算”。
+- **D6 零等待预算边界**：用户明确 `sync` 时始终为 decision wait，`waitBudgetMs=0` 时 `effectiveWaitBudgetMs=0`（上层不等待，直接返回 `accepted` + 同一 `task_id`，任务继续、不取消/不重启）；`background` 立即 accepted；`auto` 在 `waitBudgetMs=0` 时直接 `decision:background, reason:zero_wait_budget`（立即 accepted，不做估算/置信度判定），其余用上表/接口实现。
 - `sync→background` 不变量：不创建新任务/新 `task_id`、不重启 Worker、不丢弃已有进度/暂存文件、不重复下载/启动第二执行器；只是调用方停止等待并收到 accepted（TASK-LIFECYCLE/ARCHITECTURE 约束）。
 
 ### 5.3 动态重估
@@ -93,18 +93,18 @@ confidence = f(sampleCount, speedCV, totalKnown, recentSwitches, sourceType, age
 | 配置 | 初始参考值 | 说明 |
 | --- | --- | --- |
 | `prediction.enabled` | true（Phase 2 生效；Phase 1 可仅接口） | 关闭时降级为保守策略（或按 executionMode/wait 预算） |
-| `syncMaxSeconds` | 15 | 短耗时同步倾向阈值（可配置，不是硬编码） |
-| `asyncMinSeconds` | 45 | 长耗时后台倾向阈值（可配置） |
-| `minConfidenceForSync` | 建议 0.7（待校准） | 同步所需最低置信度 |
-| `waitBudgetMs` | 30000（可配置） | 调用方等待预算默认值；工具上限需 ≥该值 + 余量 |
-| `timeoutMs`（任务） | 600000 | 任务执行超时默认值（与等待预算分离） |
-| `ewmaAlphaNow` | 0.25（待校准） | 当前任务速度 EWMA |
-| `ewmaAlphaHistory` | 0.15（待校准） | 历史速度 EWMA |
-| `statsHalfLifeDays` | 7 | 分组样本时间衰减（Phase 2） |
-| `verifyBytesPerSecEstimate` | 实测/历史校准，初始保守值 | 校验耗时估算（仅需校验时计入）；不编造性能提升 |
-| `retryOverheadEstimate` | 按历史可重试错误率估算；无数据为 0/保守 | `T_retry_expected` |
-| `safetyMarginSeconds` | 可配置（如 2s） | sync 等待预算安全余量 |
-| `lowSpeedRatio` / `lowSpeedSeconds` | 0.5 / 15（Phase 2，动态换线用） | 仅设计预留，Phase 0 不实现 |
+| `prediction.syncMaxSeconds` | 15 | 短耗时同步倾向阈值（可配置，不是硬编码） |
+| `prediction.asyncMinSeconds` | 45 | 长耗时后台倾向阈值（可配置） |
+| `prediction.minConfidenceForSync` | 建议 0.7（待校准） | 同步所需最低置信度 |
+| `waitBudgetMs` | 30000（可配置） | 调用方等待预算默认值（顶层键）；工具上限需 ≥该值 + 余量 |
+| `timeoutMs`（任务） | 600000 | 任务执行超时默认值（顶层键，与等待预算分离） |
+| `prediction.ewmaAlphaNow` | 0.25（待校准） | 当前任务速度 EWMA |
+| `prediction.ewmaAlphaHistory` | 0.15（待校准） | 历史速度 EWMA |
+| `prediction.statsHalfLifeDays` | 7 | 分组样本时间衰减（Phase 2） |
+| `prediction.verifyBytesPerSecEstimate` | 实测/历史校准，初始保守值 | 校验耗时估算（仅需校验时计入）；不编造性能提升 |
+| `prediction.retryOverheadEstimate` | 按历史可重试错误率估算；无数据为 0/保守 | `T_retry_expected` |
+| `prediction.safetyMarginSeconds` | 可配置（如 2s），默认 0 | 预测等待预算安全余量（秒；换算毫秒向上取整）；旧 `safetyMarginMs` 不属于 schema |
+| `prediction.lowSpeedRatio` / `prediction.lowSpeedSeconds` | 0.5 / 15（Phase 2，动态换线用） | 仅设计预留，Phase 0 不实现 |
 
 - 时长单位在配置/文档/代码中统一：对外工具参数秒 vs 毫秒需明确字段名（`*Ms` 一律毫秒；`*Seconds` 秒）；内部计算统一 bytes/s 与秒。
 

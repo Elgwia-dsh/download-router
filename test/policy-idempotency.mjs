@@ -77,6 +77,11 @@ t('T03 canonicalizeUrl: minimal normalization, query/order/signature preserved',
     // path case/trailing slash preserved
     assert.notEqual(canonicalizeUrl('https://x.test/A').value, canonicalizeUrl('https://x.test/a').value);
     assert.notEqual(canonicalizeUrl('https://x.test/a').value, canonicalizeUrl('https://x.test/a/').value);
+    // D1/audit fix: raw path dot segments and percent-encoding must be preserved, not resolved by WHATWG URL
+    assert.equal(canonicalizeUrl('https://example.com/a/../b').value, 'https://example.com/a/../b');
+    assert.equal(canonicalizeUrl('https://example.com/a/./b').value, 'https://example.com/a/./b');
+    assert.equal(canonicalizeUrl('https://example.com/A%2fB?x=1%2f2&sig=AbC%2f#frag').value, 'https://example.com/A%2fB?x=1%2f2&sig=AbC%2f');
+    assert.equal(canonicalizeUrl('https://example.com/a\\\\b').value, 'https://example.com/a\\\\b');
     // userinfo preserved, fragment removed, default port normalized, non-default kept
     assert.equal(canonicalizeUrl('http://User:Pass@EXAMPLE.com:80/A#x').value, 'http://User:Pass@example.com/A');
     assert.equal(canonicalizeUrl('http://example.com:8080/A').value, 'http://example.com:8080/A');
@@ -315,6 +320,37 @@ t('T03 decideReuse: completed reuse, force, refreshBaseline, incompatibility, TT
     assert.equal(customTtlExpired.reason, 'reuse_expired');
 });
 
+t('T03 decideReuse: reverify is never turned into create_new by TTL or control conflicts', () => {
+    const base = normReq({}, {}, 'posix').n;
+    const oldCompleted = existingFrom('completed', base, { completedAt: NOW - 31 * 86400000 });
+    // D1: TTL expired / reuse disabled / missing completedAt never create a new download for reverify.
+    for (const [task, config] of [
+        [oldCompleted, {}],
+        [existingFrom('completed', base, { completedAt: NOW - 1000 }), { idempotency: { reuseCompleted: false } }],
+        [existingFrom('completed', base, { completedAt: NOW - 1000 }), { idempotency: { completedTtlDays: 0 } }],
+        [existingFrom('completed', base), {}]
+    ]) {
+        const r = decideReuse({ existing: task, incoming: { ...BASE_REQ, reverify: true }, now: NOW, platform: 'posix', config });
+        assert.equal(r.action, 'reuse_completed');
+        assert.equal(r.reason, 'reverify_candidate');
+        assert.equal(r.taskId, 'task-1');
+    }
+    // reverify + force / refreshBaseline are conflicting controls, rejected rather than create_new
+    const forceRev = decideReuse({ existing: oldCompleted, incoming: { ...BASE_REQ, reverify: true, force: true }, now: NOW, platform: 'posix' });
+    assert.equal(forceRev.action, 'reject');
+    assert.equal(forceRev.reason, 'conflicting_force_reverify');
+    assert.equal(forceRev.errorCode, 'CONFLICTING_PARAMS');
+    const refreshRev = decideReuse({ existing: oldCompleted, incoming: { ...BASE_REQ, reverify: true, refreshBaseline: true }, now: NOW, platform: 'posix' });
+    assert.equal(refreshRev.action, 'reject');
+    assert.equal(refreshRev.reason, 'refresh_baseline_not_applicable_for_reverify');
+    assert.equal(refreshRev.errorCode, 'CONFLICTING_PARAMS');
+    // reverify with incompatible content params is a parameter conflict, never create_new
+    const paramRev = decideReuse({ existing: oldCompleted, incoming: { ...BASE_REQ, reverify: true, mirrors: false }, now: NOW, platform: 'posix' });
+    assert.equal(paramRev.action, 'param_conflict');
+    assert.equal(paramRev.errorCode, 'TASK_PARAMETER_CONFLICT');
+    assert.ok(paramRev.differing.includes('content.mirrors'));
+});
+
 t('T03 decideReuse: terminal failed/canceled create_new; invalid inputs', () => {
     const base = normReq({}, {}, 'posix').n;
     for (const s of ['failed', 'canceled']) {
@@ -429,6 +465,39 @@ t('T03 evaluateCompletedReuse: fast reuse and blocking requirements', () => {
     assert.equal(reverify.reason, 'reverify_requested');
     assert.equal(reverify.identityCheck, 'match');
 
+    // D1: TTL expired / reuse disabled / missing completedAt must not block reverify or suggest a new task.
+    const reverifyExpired = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, reverify: true }, fileIdentity: identity, verification, now: NOW + 31 * 86400000, config: {} });
+    assert.equal(reverifyExpired.eligible, false);
+    assert.equal(reverifyExpired.requiresReverify, true);
+    assert.equal(reverifyExpired.ttlOk, false);
+    assert.equal(reverifyExpired.reason, 'reverify_requested');
+    const reverifyDisabled = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, reverify: true }, fileIdentity: identity, verification, now: NOW, config: { idempotency: { reuseCompleted: false } } });
+    assert.equal(reverifyDisabled.requiresReverify, true);
+    assert.equal(reverifyDisabled.ttlOk, false);
+    assert.equal(reverifyDisabled.reason, 'reverify_requested');
+    const reverifyNoCompletedAt = evaluateCompletedReuse({ task: { ...task, completedAt: null }, incoming: { ...baseIncoming, reverify: true }, fileIdentity: identity, verification, now: NOW, config: {} });
+    assert.equal(reverifyNoCompletedAt.requiresReverify, true);
+    assert.equal(reverifyNoCompletedAt.ttlOk, false);
+    assert.equal(reverifyNoCompletedAt.reason, 'reverify_requested');
+    // Historical identity mismatch does not block reverify: current file stability is checked by the reverify flow.
+    const reverifyChanged = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, reverify: true }, fileIdentity: { ...identity, mtimeMs: 9999 }, verification, now: NOW, config: {} });
+    assert.equal(reverifyChanged.eligible, false);
+    assert.equal(reverifyChanged.identityCheck, 'mismatch');
+    assert.equal(reverifyChanged.requiresReverify, true);
+    assert.equal(reverifyChanged.reason, 'reverify_requested');
+    // Control conflicts are surfaced; never eligible for normal reuse.
+    const reverifyForce = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, reverify: true, force: true }, fileIdentity: identity, verification, now: NOW, config: {} });
+    assert.equal(reverifyForce.eligible, false);
+    assert.equal(reverifyForce.reason, 'conflicting_control_params');
+    const reverifyRefresh = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, reverify: true, refreshBaseline: true }, fileIdentity: identity, verification, now: NOW, config: {} });
+    assert.equal(reverifyRefresh.eligible, false);
+    assert.equal(reverifyRefresh.reason, 'conflicting_control_params');
+    // Missing / non-regular file still blocks reverify candidate; it is never a download decision.
+    const reverifyMissing = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, reverify: true }, fileIdentity: { ...identity, presence: 'missing' }, verification, now: NOW, config: {} });
+    assert.equal(reverifyMissing.eligible, false);
+    assert.equal(reverifyMissing.requiresReverify, true);
+    assert.equal(reverifyMissing.reason, 'artifact_missing');
+
     const force = evaluateCompletedReuse({ task, incoming: { ...baseIncoming, force: true }, fileIdentity: identity, verification, now: NOW, config: {} });
     assert.equal(force.eligible, false);
     assert.equal(force.reason, 'force');
@@ -490,19 +559,40 @@ t('T03 evaluateCompletedReuse: verification requirements cannot be ignored', () 
     assert.equal(inconsistentRes.verificationOk, false);
     assert.equal(inconsistentRes.reason, 'reuse_verify_required');
 
-    // verify=always with no checksum requires existing verification to have a computed/verified digest.
+    // verify=always with no checksum requires a trusted verified digest; computed/not_requested are NOT sufficient.
     const normOnDemand = normReq({}, {}, 'posix').n;
     const taskNoChecksum = existingFrom('completed', normOnDemand, { completedAt: NOW - 1000, artifact: { identity }, verification: { status: 'not_requested' } });
     const alwaysIncoming = { ...normOnDemand, verify: 'always' };
     const alwaysFail = evaluateCompletedReuse({ task: taskNoChecksum, incoming: alwaysIncoming, fileIdentity: identity, verification: { status: 'not_requested' }, now: NOW, config: {} });
     assert.equal(alwaysFail.verificationOk, false);
     assert.equal(alwaysFail.reason, 'parameters_incompatible'); // verify mode itself differs from stored task params
-    // Even if task params matched 'always', a not_requested verification is not enough.
-    const taskAlways = existingFrom('completed', normReq({ verify: 'always' }, {}, 'posix').n, { completedAt: NOW - 1000, artifact: { identity }, verification: { status: 'not_requested' } });
     const alwaysNorm = normReq({ verify: 'always' }, {}, 'posix').n;
-    const alwaysResult = evaluateCompletedReuse({ task: taskAlways, incoming: { ...alwaysNorm }, fileIdentity: identity, verification: { status: 'not_requested' }, now: NOW, config: {} });
-    assert.equal(alwaysResult.verificationOk, false);
-    assert.equal(alwaysResult.reason, 'reuse_verify_required');
+    const taskAlways = existingFrom('completed', alwaysNorm, { completedAt: NOW - 1000, artifact: { identity }, verification: { status: 'not_requested' } });
+    const alwaysNotRequested = evaluateCompletedReuse({ task: taskAlways, incoming: { ...alwaysNorm }, fileIdentity: identity, verification: { status: 'not_requested' }, now: NOW, config: {} });
+    assert.equal(alwaysNotRequested.verificationOk, false);
+    assert.equal(alwaysNotRequested.reason, 'reuse_verify_required');
+    // computed (even with a digest) is explicitly not sufficient for verify:'always'
+    const computedWithDigest = { status: 'computed', algo: 'sha256', expected: null, actual: SHA, expectedSource: null, trustLevel: 'none' };
+    const alwaysComputed = evaluateCompletedReuse({ task: taskAlways, incoming: { ...alwaysNorm }, fileIdentity: identity, verification: computedWithDigest, now: NOW, config: {} });
+    assert.equal(alwaysComputed.verificationOk, false);
+    assert.equal(alwaysComputed.eligible, false);
+    assert.equal(alwaysComputed.reason, 'reuse_verify_required');
+    const computedNull = { status: 'computed', algo: 'sha256', expected: null, actual: null, expectedSource: null, trustLevel: 'none' };
+    const alwaysComputedNull = evaluateCompletedReuse({ task: taskAlways, incoming: { ...alwaysNorm }, fileIdentity: identity, verification: computedNull, now: NOW, config: {} });
+    assert.equal(alwaysComputedNull.verificationOk, false);
+    assert.equal(alwaysComputedNull.reason, 'reuse_verify_required');
+    // a trusted, matching verified record still satisfies verify:'always'
+    const trustedVerified = { status: 'verified', algo: 'sha256', expected: SHA, actual: SHA, expectedSource: 'upstream_official', trustLevel: 'upstream_official' };
+    const alwaysVerified = evaluateCompletedReuse({ task: taskAlways, incoming: { ...alwaysNorm }, fileIdentity: identity, verification: trustedVerified, now: NOW, config: {} });
+    assert.equal(alwaysVerified.verificationOk, true);
+    assert.equal(alwaysVerified.eligible, true);
+    assert.equal(alwaysVerified.reason, 'eligible');
+    // reverify does not rely on the stored verification requirement; it must still be a reverify candidate.
+    const reverifyWithBadStored = evaluateCompletedReuse({ task, incoming: { ...norm, reverify: true }, fileIdentity: identity, verification: badStored, now: NOW, config: {} });
+    assert.equal(reverifyWithBadStored.verificationOk, false);
+    assert.equal(reverifyWithBadStored.eligible, false);
+    assert.equal(reverifyWithBadStored.requiresReverify, true);
+    assert.equal(reverifyWithBadStored.reason, 'reverify_requested');
 
     const mismatchTask = existingFrom('completed', normOnDemand, { completedAt: NOW - 1000, artifact: { identity }, verification: { status: 'mismatch', expected: SHA, actual: SHA2, expectedSource: 'request' } });
     const mismatchRes = evaluateCompletedReuse({ task: mismatchTask, incoming: { ...normOnDemand }, fileIdentity: identity, verification: mismatchTask.verification, now: NOW, config: {} });

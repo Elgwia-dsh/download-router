@@ -6,8 +6,28 @@ import http from 'node:http';
 
 export const DEFAULT_PAYLOAD = Buffer.from(Array.from({ length: 200 }, (_, i) => (i * 37) % 251));
 
-export function createLocalHttpServer({ payload = DEFAULT_PAYLOAD, routes } = {}) {
+export function createLocalHttpServer({ payload = DEFAULT_PAYLOAD, routes, etag = '"local-fixture-etag"', lastModified } = {}) {
     if (!Buffer.isBuffer(payload)) throw new TypeError('payload must be a Buffer');
+    let lastModifiedHeader = null;
+    if (lastModified !== undefined && lastModified !== null) {
+        if (lastModified instanceof Date) {
+            if (Number.isNaN(lastModified.getTime())) throw new TypeError('lastModified Date is invalid');
+            lastModifiedHeader = lastModified.toUTCString();
+        } else if (typeof lastModified === 'number') {
+            if (!Number.isFinite(lastModified)) throw new TypeError('lastModified number must be finite');
+            lastModifiedHeader = new Date(lastModified).toUTCString();
+        } else if (typeof lastModified === 'string') {
+            lastModifiedHeader = lastModified;
+        } else {
+            throw new TypeError('lastModified must be a Date, number, or string');
+        }
+    }
+    const cacheHeaders = () => {
+        const h = {};
+        if (etag !== null && etag !== false) h.etag = String(etag);
+        if (lastModifiedHeader !== null) h['last-modified'] = lastModifiedHeader;
+        return h;
+    };
     let base = '';
     const server = http.createServer((req, res) => {
         const u = new URL(req.url, 'http://127.0.0.1');
@@ -27,7 +47,7 @@ export function createLocalHttpServer({ payload = DEFAULT_PAYLOAD, routes } = {}
                         'content-length': end - start + 1,
                         'content-range': 'bytes ' + start + '-' + end + '/' + buf.length,
                         'accept-ranges': 'bytes',
-                        'etag': '"local-fixture-etag"'
+                        ...cacheHeaders()
                     });
                     res.end(buf.subarray(start, end + 1));
                     return;
@@ -36,7 +56,7 @@ export function createLocalHttpServer({ payload = DEFAULT_PAYLOAD, routes } = {}
             res.writeHead(200, {
                 'content-length': buf.length,
                 'accept-ranges': 'bytes',
-                'etag': '"local-fixture-etag"'
+                ...cacheHeaders()
             });
             res.end(buf);
         };

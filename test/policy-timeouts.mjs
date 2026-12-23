@@ -56,6 +56,17 @@ t('T04 planWaitPolicy: explicit modes', () => {
     const syncDef = planWaitPolicy({ executionMode: 'sync' });
     assert.equal(syncDef.decision, 'wait');
     assert.equal(syncDef.effectiveWaitBudgetMs, 30000);
+    // D6: zero wait budget boundary is explicit per execution mode.
+    // sync remains wait with effective budget 0 (upper layer waits 0 -> accepted);
+    // auto is background immediately with reason zero_wait_budget.
+    assert.deepEqual(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 0, confidence: 0.9, waitBudgetMs: 0 }),
+        { ok: true, decision: 'background', reason: 'zero_wait_budget', effectiveWaitBudgetMs: 0 });
+    assert.deepEqual(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 0 }),
+        { ok: true, decision: 'background', reason: 'zero_wait_budget', effectiveWaitBudgetMs: 0 });
+    assert.deepEqual(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: undefined, confidence: 0.1, waitBudgetMs: 0 }),
+        { ok: true, decision: 'background', reason: 'zero_wait_budget', effectiveWaitBudgetMs: 0 });
+    assert.deepEqual(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 0, confidence: 0.9, waitBudgetMs: 1 }),
+        { ok: true, decision: 'wait', reason: 'estimate_within_sync_threshold_and_budget', effectiveWaitBudgetMs: 1 });
 });
 
 t('T04 planWaitPolicy: auto uses estimate/confidence/budget', () => {
@@ -77,11 +88,13 @@ t('T04 planWaitPolicy: auto uses estimate/confidence/budget', () => {
 });
 
 t('T04 planWaitPolicy: configurable thresholds and safety margins', () => {
-    // default budget 30000: estimate 29 exceeds budget unless margin config lowers thresholds
-    assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 10000, config: { prediction: { safetyMarginMs: 2000 } } }).decision, 'background');
-    assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 12000, config: { prediction: { safetyMarginMs: 2000 } } }).decision, 'wait');
+    // Unified schema: all prediction tuning lives under config.prediction.*
+    // and the safety margin is expressed in seconds (default 0).
+    assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 10000 }).decision, 'wait');
     assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 11500, config: { prediction: { safetyMarginSeconds: 2 } } }).decision, 'background');
     assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 12000, config: { prediction: { safetyMarginSeconds: 2 } } }).decision, 'wait');
+    // The old safetyMarginMs name is not part of the schema and must not tune the margin.
+    assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 10000, config: { prediction: { safetyMarginMs: 5000 } } }).decision, 'wait');
     assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.6, waitBudgetMs: 20000, config: { prediction: { minConfidenceForSync: 0.5 } } }).decision, 'wait');
     const custom = { prediction: { syncMaxSeconds: 5, asyncMinSeconds: 20 } };
     assert.equal(planWaitPolicy({ executionMode: 'auto', estimatedSeconds: 10, confidence: 0.9, waitBudgetMs: 15000, config: custom }).decision, 'wait');
@@ -98,8 +111,10 @@ t('T04 planWaitPolicy: invalid arguments and config', () => {
     assert.equal(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 5000, config: { limits: { maxWaitBudgetMs: 1000 }, clampWaitBudget: true } }).effectiveWaitBudgetMs, 1000);
     expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: 'bad' }), 'INVALID_ARGUMENT');
     expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: { prediction: { minConfidenceForSync: 2 } } }), 'INVALID_ARGUMENT');
-    expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: { prediction: { safetyMarginMs: -1 } } }), 'INVALID_ARGUMENT');
+    expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: { prediction: { safetyMarginSeconds: -1 } } }), 'INVALID_ARGUMENT');
+    expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: { prediction: { safetyMarginSeconds: Infinity } } }), 'INVALID_ARGUMENT');
     expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: { prediction: { syncMaxSeconds: 50, asyncMinSeconds: 40 } } }), 'INVALID_ARGUMENT');
+    expectCode(planWaitPolicy({ executionMode: 'auto', waitBudgetMs: 1000, config: { prediction: 'bad' } }), 'INVALID_ARGUMENT');
 });
 
 t('T04 pure inputs are not mutated', () => {

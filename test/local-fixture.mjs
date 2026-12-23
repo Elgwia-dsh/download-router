@@ -91,6 +91,26 @@ try {
         assert.equal(got.ended, false);
     });
 
+    await t('T06 fixture: ETag and Last-Modified are configurable for 200 and 206', async () => {
+        const customHeaders = createLocalHttpServer({
+            etag: '"custom-etag-v2"',
+            lastModified: new Date('2026-12-24T00:00:00.000Z')
+        });
+        await customHeaders.start();
+        try {
+            const full = await request(customHeaders.base, '/file');
+            assert.equal(full.status, 200);
+            assert.equal(full.headers.etag, '"custom-etag-v2"');
+            assert.equal(full.headers['last-modified'], 'Thu, 24 Dec 2026 00:00:00 GMT');
+            const ranged = await request(customHeaders.base, '/file', { headers: { range: 'bytes=0-9' } });
+            assert.equal(ranged.status, 206);
+            assert.equal(ranged.headers.etag, '"custom-etag-v2"');
+            assert.equal(ranged.headers['last-modified'], 'Thu, 24 Dec 2026 00:00:00 GMT');
+        } finally {
+            await customHeaders.close();
+        }
+    });
+
     await t('T06 fixture: custom routes and close is clean', async () => {
         const custom = createLocalHttpServer({
             routes: (req, res) => {
