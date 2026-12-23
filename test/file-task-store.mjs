@@ -110,6 +110,21 @@ try {
         assert.equal(readFileSync(finalFile, 'utf8'), 'DO-NOT-DELETE');
         assert.equal(await store.get('ft-1'), null);
     });
+
+    await t('F06 readOnly 状态查询：不创建目录/文件，get/list 可读，任何写方法拒绝且无副作用', async () => {
+        const base = newDir();
+        const dataDir = join(base, 'absent-data-dir');
+        const ro = createFileTaskStore({ dataDir, now: () => NOW, readOnly: true });
+        assert.equal(await ro.get('none'), null);
+        assert.deepEqual(await ro.list({}), { items: [] });
+        assert.equal(existsSync(dataDir), false, 'read-only store must not create dataDir/tasks/locks');
+        await assert.rejects(ro.create(record({ destinationClaim: join(base, 'x.bin') })), (e) => e.code === 'STORE_IO_ERROR');
+        await assert.rejects(ro.update('none', { progress: { bytes: 1 } }, { expectedVersion: 0 }), (e) => e.code === 'STORE_IO_ERROR');
+        await assert.rejects(ro.delete('none'), (e) => e.code === 'STORE_IO_ERROR');
+        await assert.rejects(ro.recover({ now: NOW }), (e) => e.code === 'STORE_IO_ERROR');
+        await assert.rejects(ro.cleanup({ now: NOW }), (e) => e.code === 'STORE_IO_ERROR');
+        assert.equal(existsSync(dataDir), false);
+    });
 } finally {
     for (const d of roots) { try { rmSync(d, { recursive: true, force: true }); } catch { /* noop */ } }
 }
