@@ -7,10 +7,18 @@
 import sys, json, time, os, re, hashlib, urllib.request, urllib.error
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """不自动跟随重定向：把 Location 交回 Node 侧逐跳校验（防重定向进私网）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def build_opener(proxy):
-    if not proxy:
-        return urllib.request.build_opener()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    handlers = [NoRedirect()]
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(*handlers)
 
 
 def main():
@@ -84,6 +92,13 @@ def main():
             out["sha256"] = h.hexdigest()
             out["ok"] = got > 0
             r.close()
+    except urllib.error.HTTPError as e:
+        out["status"] = e.code
+        if 300 <= e.code < 400 and e.headers is not None:
+            loc = e.headers.get("Location")
+            if loc:
+                out["redirect"] = loc
+        out["error"] = "%s: %s" % (type(e).__name__, e)
     except Exception as e:
         out["error"] = "%s: %s" % (type(e).__name__, e)
         try:

@@ -3,6 +3,79 @@
 All notable changes to this project are documented here.
 项目的重要变更记录在此文件；README 只负责介绍，不写更新说明。
 
+## [1.0.5] — 2026-12-23
+
+### Fixed
+
+- **进度写盘节流**：`createProgressReporter` 以前每个 patch 都同步写 JSON + 重命名，
+  node 栈每个 data chunk 都触发一次进度回调，高速下载时变成每块一次同步写盘。现在
+  高频字节/速度更新合并（默认最多每 200ms 写一次），`phase` / `route` / `via` /
+  `ok` / `error` / `degraded` / `dest` / `path` 变化立即写；新增 `flush()` 强制写出
+  最新状态（CLI 下载结束后调用），`stop()` 取消待写定时器。
+- **重定向逐跳校验（防 SSRF 绕过）**：以前只校验初始 URL，node 的 `follow()`、curl 的
+  `-L`、python urllib 等会自动跟随 302 到内网地址。现在：
+  - node：`follow()` 每一跳重定向都过 `validateTarget`；
+  - python：`pyfetch.py` 禁用自动重定向，把 `Location` 交回 Node 侧逐跳校验；
+  - curl：去掉 `-L`，用 `-w %{redirect_url}` 自己循环，每跳校验并受预算约束；
+  - wget / iwr：先由 `resolveSafeRedirects()` 用 Node 走完并校验整条链，再把最终 URL
+    交给它们，并关掉它们自己的自动跟随（`--max-redirect=0` / `-MaximumRedirection 0`）；
+  - aria2：没有关闭自动跟随的选项，同样先由 `resolveSafeRedirects()` 解析并校验最终 URL；
+  - BITS：兜底前同样经过 `resolveSafeRedirects()`，拿到的是校验过的最终地址。
+  新增 `validateRedirect(currentUrl, location, opts)` 纯函数处理相对 Location。
+- **`.part` 跨路清理**：换路径 / 换镜像前清掉上一条路留下的 `.part`、`.aria2` 控制文件
+  （目标文件在本次运行前不存在时一并删掉），主路径、降级兜底、BITS 兜底、sha256 不匹配、
+  yt-dlp 校验失败后都清理；node 传输在失败时先等写流关闭再返回，避免 Windows 上删 `.part`
+  报 EBUSY。
+- **aria2 不兼容选项**：本机 aria2 1.37 不支持 `--max-redirect`（已实测会报 unknown option），
+  不传该选项；重定向防护由上面的 `resolveSafeRedirects()` 承担。
+
+### Added
+
+- **BITS 无探测兜底**：BITS 不支持 Range 探测，永远不进常规候选；Windows 完整权限
+  （`env.mode === 'full'`）下所有可探测路径与降级兜底都没成功后，作为最后手段再试一次
+  （不要求代理在线），带 sha256 校验，结果带 `lastResort: 'bits'` 与 `note`。
+- **`opts.env` 注入**：`download()` 接受环境快照参数供自检 / 诊断使用，跳过 `detectEnv`
+  的外部探测；正常调用不传。
+- **本地 HTTP 端到端测试 `test-e2e.mjs`**（6 项，不联网）：127.0.0.1 本地服务器 + 注入
+  环境，真实跑 `download()`：正常下载、正确 sha256、两跳重定向、sha256 不匹配清理、
+  截断清理、预算超时；`npm test` 现在依次跑 `test.mjs && test-e2e.mjs`。
+
+### Changed
+
+- 自检 64 项（新增 validateRedirect、.part 清理、BITS 兜底路由、进度节流等）。
+
+## [1.0.4] — 2026-12-23
+
+### Fixed
+
+- **小文件误判**：探测只收到一小段（超时/中断）但总长超过 1 MB 的大文件，以前因
+  `bytes < probeBytes && status === 200` 被判成小文件并排到最前，慢路反而优先。
+  现在只有确认总长不超过探测量，或总长未知且 200 返回确实小于探测量，才算小文件
+  （`judgeProbe` 纯函数，可单测）。
+- **兜底重试补齐 sha256 校验**：降级兜底（`degraded`）下载以前跳过摘要校验；现在校验
+  不匹配会删掉坏文件并继续试下一个达到兜底线的路径。主路径与 `--special ytdlp` 的摘要
+  不匹配也会删掉落盘的坏文件，不会留给后续环节。
+- **`--no-mirrors` 之前不生效**：参数解析改为识别布尔开关，且不再把后面的 URL 当成
+  `--no-mirrors` 的值吃掉；`--refresh`、`--status` 等布尔开关放在 URL 前面也正常。
+- **PowerShell 栈沙箱排除**：`iwr` 路由现在和 README 一致，只在 `mode === 'full'`
+  时可用（以前只要装了 pwsh 就会进沙箱候选）。
+- **yt-dlp / git 不再自动进候选**：它们只由 `--special` 显式触发；以前自动加入但没有
+  探测/下载实现，只会多出必然失败的候选。
+- **PowerShell 命令单引号转义**：IWR / BITS 命令里的 URL、落盘路径、代理地址单引号
+  转义后再拼进去。
+- **超时预算真正共享**：`deadline` 从权限/安全校验之后立刻开始计，基准测量、探测、
+  下载重试、兜底都算同一个 `--timeout`；非法 `--timeout`（NaN / ≤0）退回默认值。
+- **安全闸补漏**：拒绝带尾点的 `localhost.`，并识别 IPv4 映射的 IPv6 私网地址
+  （`::ffff:127.0.0.1` 等，URL 规范化后的十六进制形式也覆盖）。
+- **CLI 可被 import 而不执行**：入口判断改用 canonical path（兼容符号链接），
+  `parseArgs` 可单独单测。
+
+### Changed
+
+- **基准测量分批并发**：首次基准测量改用与任务探测相同的 `probeConcurrency`（默认 4）
+  分批跑，键顺序保持 `分类 → 路径` 不变，避免首次测基准把时间串行拖长。
+- 自检从 50 项扩到 60 项（新增探测判定 / 排序 / 兜底候选 / 布尔开关 / IPv6 私网等）。
+
 ## [1.0.3] — 2026-12-16
 
 ### Added

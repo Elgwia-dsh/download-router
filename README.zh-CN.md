@@ -137,6 +137,9 @@ download-router 干的事很简单：先看清楚这台机器上有哪些路、�
 
 `yt-dlp` 和 `git` 要手动开，因为它们改变了「下载」的意思：yt-dlp 会自动合成分段的视频，git 拿到的是一整个目录，不是单个文件。
 
+BITS 不支持 Range 探测，不会出现在常规候选里；只有在 Windows 完整权限下、其它路径都失败后，才作为最后兜底再试一次。
+所有传输栈都做重定向逐跳校验：不会跟随跳转到 `localhost` / 私网 / 非 http(s) 的 Location；wget、PowerShell、aria2、BITS 会先由调度器解析并校验整条重定向链，再把最终地址交给对应工具。
+
 ## 镜像
 
 对几个常见的站点，会顺手试一下镜像地址；镜像挂了不影响原地址。
@@ -251,6 +254,7 @@ node bin/dl.js <url> --config ./config.local.json
 
 ```bash
 node test.mjs          # 只跑逻辑
+node test-e2e.mjs      # 本地 HTTP 端到端（不联网）
 node test.mjs --live   # 再加一次环境检查和 1 MB 测速
 ```
 

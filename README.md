@@ -137,6 +137,9 @@ Inside a tier it depends on where the file lives: **overseas prefers the proxy, 
 
 `yt-dlp` and `git` must be asked for, because they change what "download" means: yt-dlp merges video segments, git fetches a whole folder instead of one file.
 
+BITS does not support range probes, so it never appears among regular candidates; only with full permissions on Windows, after every other route has failed, it is tried once as a last resort.
+Every transport validates redirects hop by hop: a Location pointing at `localhost`, a private network, or a non-http(s) scheme is rejected. wget, PowerShell, aria2 and BITS first have the whole redirect chain resolved and validated by the scheduler, which then hands them the final URL.
+
 ## Mirrors
 
 For a few known sites it also tries mirror addresses. A dead mirror never breaks the original.
@@ -253,6 +256,7 @@ Both live in the data folder (default `~/.download-router`).
 
 ```bash
 node test.mjs          # logic only
+node test-e2e.mjs      # local HTTP end-to-end (no network)
 node test.mjs --live   # plus one environment check and one 1 MB probe
 ```
 

@@ -15,9 +15,10 @@
  * 输出默认是 JSON（机器可读），--human 输出一行摘要。
  * 退出码：0 成功；1 失败/回退人工；2 用法错误。
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveConfig, defaultConfig } from '../lib/config.js';
 import { detectAll } from '../lib/detect.js';
 import { download, probeUrl } from '../lib/router.js';
@@ -26,7 +27,7 @@ import { createProgressReporter } from '../lib/progress.js';
 import { clampTransportMode, describePermission, fromEnv as permissionFromEnv, resolvePermission } from '../lib/permission.js';
 import { ROUTES, SPECIAL_ROUTES, BENCH_TARGETS } from '../lib/routes.js';
 
-export const VERSION = '1.0.3';
+export const VERSION = '1.0.5';
 
 /** 结果写 stdout，或写 --result 指定的文件（插件用它做文件交接）。 */
 function emit(obj, resultFile) {
@@ -35,7 +36,12 @@ function emit(obj, resultFile) {
     console.log(text);
 }
 
-function parseArgs(argv) {
+/** 不带值的开关：遇到它们时不要把后面的参数（比如 URL）当成值吃掉。 */
+const BOOLEAN_FLAGS = new Set([
+    'refresh', 'no-mirrors', 'human', 'json', 'help', 'h', 'version', 'status', 'baseline',
+]);
+
+export function parseArgs(argv) {
     const out = { _: [] };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
@@ -43,6 +49,7 @@ function parseArgs(argv) {
         if (a.startsWith('--')) {
             const key = a.slice(2);
             const next = argv[i + 1];
+            if (BOOLEAN_FLAGS.has(key)) { out[key] = true; continue; }
             if (next !== undefined && !next.startsWith('--')) { out[key] = next; i++; }
             else out[key] = true;
         } else out._.push(a);
@@ -79,8 +86,12 @@ async function main() {
     const args = parseArgs(process.argv.slice(2));
     const explicit = {};
     if (args['dest-dir']) explicit.destDir = String(args['dest-dir']);
-    if (args.mirrors === false) explicit.mirrors = false;
-    if (args.timeout) explicit.timeoutMs = Number(args.timeout);
+    const noMirrors = args.mirrors === false || args['no-mirrors'] === true;
+    if (noMirrors) explicit.mirrors = false;
+    if (args.timeout) {
+        const n = Number(args.timeout);
+        if (Number.isFinite(n) && n > 0) explicit.timeoutMs = n;
+    }
     if (args.proxy) explicit.proxy = { ...defaultConfig().proxy, url: String(args.proxy) };
 
     // 宿主权限：环境里带了就用，没带则下游按只读处理。
@@ -186,29 +197,44 @@ async function main() {
     const url = args._[0];
     if (!url) { console.error('usage: dl <url>  （或 --help / --status / --baseline / --probe <url>）'); process.exitCode = 2; return; }
 
+    const progress = createProgressReporter(process.env.DL_PROGRESS_FILE || '', {
+        phase: 'preparing',
+        url,
+        dest: args.dest ? String(args.dest) : undefined,
+    });
     const res = await download({
         cfg,
         url,
         dest: args.dest ? String(args.dest) : undefined,
         sha256: args.sha256 ? String(args.sha256) : undefined,
-        timeoutMs: args.timeout ? Number(args.timeout) : undefined,
+        timeoutMs: explicit.timeoutMs,
         mode: clampTransportMode(args.mode && args.mode !== 'auto' ? String(args.mode) : undefined, gate.permission),
         special: args.special ? String(args.special) : undefined,
         refreshBaseline: Boolean(args.refresh),
-        mirrors: args.mirrors === false ? false : undefined,
-        onProgress: createProgressReporter(process.env.DL_PROGRESS_FILE || '', {
-            phase: 'preparing',
-            url,
-            dest: args.dest ? String(args.dest) : undefined,
-        }),
+        mirrors: noMirrors ? false : undefined,
+        onProgress: progress,
     });
+    // 确保被节流合并的最后一次字节/速度状态落盘（done/failed 本身已立即写）。
+    progress.flush?.();
 
     if (args.human) console.log(human(res));
     else emit({ permission: permissionText, ...res }, args.result);
     if (!res.ok) process.exitCode = 1;
 }
 
-main().catch((e) => {
-    console.error(String(e && e.stack ? e.stack : e));
-    process.exitCode = 1;
-});
+function canonicalPath(p) {
+    try { return realpathSync(p); } catch { return resolve(p); }
+}
+const invokedPath = process.argv[1] ? canonicalPath(process.argv[1]) : '';
+const selfPath = canonicalPath(fileURLToPath(import.meta.url));
+const isMain = Boolean(invokedPath) && (
+    process.platform === 'win32'
+        ? invokedPath.toLowerCase() === selfPath.toLowerCase()
+        : invokedPath === selfPath
+);
+if (isMain) {
+    main().catch((e) => {
+        console.error(String(e && e.stack ? e.stack : e));
+        process.exitCode = 1;
+    });
+}

@@ -6,18 +6,22 @@
  */
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { classify, planRoutes, mirrorCandidates, routeUsable, ROUTES } from './lib/routes.js';
 import { resolveConfig, defaultConfig } from './lib/config.js';
-import { validateTarget, validateDest, checkDownload } from './lib/guard.js';
+import { validateTarget, validateRedirect, validateDest, checkDownload } from './lib/guard.js';
 import {
     resolvePermission, writeRoots, writability, clampTransportMode,
     normalizePermission, blockedPermission, MODES,
 } from './lib/permission.js';
 import { writeBaseline, runBaseline } from './lib/baseline.js';
 import { createProgressReporter } from './lib/progress.js';
+import {
+    judgeProbe, rankCandidates, floorCandidates, cleanupAttemptArtifacts, bitsFallbackRoute,
+} from './lib/router.js';
+import { parseArgs } from './bin/dl.js';
 
 let pass = 0;
 let fail = 0;
@@ -103,11 +107,102 @@ t('planRoutes: 沙箱不出现系统 TLS 栈路径', () => {
     const ids = p.tiers.flatMap((x) => x.routes.map((r) => r.id));
     assert.ok(!ids.includes('curl-direct') && !ids.includes('iwr-direct') && !ids.includes('bits'));
 });
-t('planRoutes: 视频站带 yt-dlp（有才带）', () => {
-    const withTool = planRoutes('https://www.bilibili.com/video/BV1', { ...envFull, tools: { ...envFull.tools, ytdlp: 'yt-dlp' } });
-    assert.ok(withTool.tiers.some((x) => x.routes.some((r) => r.id === 'ytdlp')));
-    const without = planRoutes('https://www.bilibili.com/video/BV1', envFull);
-    assert.ok(!without.tiers.some((x) => x.routes.some((r) => r.id === 'ytdlp')));
+t('planRoutes: yt-dlp / git 不自动进候选（只由 --special 显式触发）', () => {
+    const withTool = planRoutes('https://www.bilibili.com/video/BV1', { ...envFull, tools: { ...envFull.tools, ytdlp: 'yt-dlp', git: 'git' } });
+    assert.ok(!withTool.tiers.some((x) => x.routes.some((r) => r.id === 'ytdlp')));
+    assert.ok(!withTool.tiers.some((x) => x.routes.some((r) => r.id === 'git')));
+});
+t('routeUsable: PowerShell 栈在沙箱不可用（即使装了）', () => {
+    const r = ROUTES.find((x) => x.id === 'iwr-direct');
+    const tools = { ...envFull.tools, pwsh: 'pwsh' };
+    assert.equal(routeUsable(r, { ...envFull, tools }), true);
+    assert.equal(routeUsable(r, { ...envSandbox, tools }), false);
+    assert.equal(routeUsable({ ...r, proxy: true, id: 'iwr-proxy' }, { ...envSandbox, proxy: { alive: true }, tools }), false);
+});
+
+/* 探测判定 / 排序 / 兜底候选 */
+t('judgeProbe: 真正的小文件直接放行；截断的大文件不算小文件', () => {
+    const opts = { base: 1000, probeBytes: 1048576, failRatio: 0.8 };
+    const tiny = judgeProbe({ ok: true, status: 200, bytes: 710, total: 710, kbps: 1 }, opts);
+    assert.equal(tiny.small, true);
+    assert.equal(tiny.verdict, 'ok');
+    const unknownTotal = judgeProbe({ ok: true, status: 200, bytes: 710, total: 0, kbps: 1 }, opts);
+    assert.equal(unknownTotal.small, true);
+    // 总长 50 MB 只收到 400 KB（超时 / 中断）：不能当小文件，按基准比是慢路
+    const truncated = judgeProbe({ ok: true, status: 200, bytes: 400000, total: 50 * 1024 * 1024, kbps: 50 }, opts);
+    assert.equal(truncated.small, false);
+    assert.equal(truncated.ratio, 0.05);
+    assert.equal(truncated.verdict, 'slow');
+    // 正常取满 1 MB 的大文件
+    const full = judgeProbe({ ok: true, status: 206, bytes: 1048576, total: 50 * 1024 * 1024, kbps: 1200 }, opts);
+    assert.equal(full.small, false);
+    assert.equal(full.verdict, 'ok');
+    // 连不上 → fail
+    assert.equal(judgeProbe({ ok: false, bytes: 0, kbps: 0 }, opts).verdict, 'fail');
+    // 没量过基准 → 不比较，允许用
+    const unmeasured = judgeProbe({ ok: true, status: 206, bytes: 1048576, total: 0, kbps: 100 }, { base: null, probeBytes: 1048576, failRatio: 0.8 });
+    assert.equal(unmeasured.ratio, null);
+    assert.equal(unmeasured.verdict, 'ok');
+});
+t('rankCandidates: 小文件优先 → 有基准比值的优先 → 速度快的优先', () => {
+    const list = [
+        { id: 'a-unmeasured-fast', small: false, ratio: null, kbps: 900 },
+        { id: 'b-measured-slow', small: false, ratio: 0.9, kbps: 500 },
+        { id: 'c-small', small: true, ratio: null, kbps: 1 },
+        { id: 'd-measured-fast', small: false, ratio: 0.95, kbps: 700 },
+    ].sort(rankCandidates);
+    assert.deepEqual(list.map((x) => x.id), ['c-small', 'd-measured-fast', 'b-measured-slow', 'a-unmeasured-fast']);
+});
+t('floorCandidates: 只留探测成功且达到兜底线的，按速度降序', () => {
+    const out = floorCandidates([
+        { id: 'failed', ok: false, ratio: 1, kbps: 999 },
+        { id: 'unmeasured', ok: true, ratio: null, kbps: 800 },
+        { id: 'below', ok: true, ratio: 0.49, kbps: 700 },
+        { id: 'at-floor', ok: true, ratio: 0.5, kbps: 100 },
+        { id: 'above', ok: true, ratio: 0.75, kbps: 300 },
+    ], 0.5);
+    assert.deepEqual(out.map((x) => x.id), ['above', 'at-floor']);
+});
+t('cleanupAttemptArtifacts: 清理 .part / .aria2，按需删目标文件', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dr-clean-'));
+    const dest = join(dir, 'file.bin');
+    writeFileSync(dest, 'data');
+    writeFileSync(`${dest}.part`, 'part');
+    writeFileSync(`${dest}.aria2`, 'ctrl');
+    cleanupAttemptArtifacts(dest);
+    assert.equal(existsSync(`${dest}.part`), false);
+    assert.equal(existsSync(`${dest}.aria2`), false);
+    assert.equal(existsSync(dest), true);
+    writeFileSync(`${dest}.part`, 'part2');
+    cleanupAttemptArtifacts(dest, { removeDest: true });
+    assert.equal(existsSync(dest), false);
+    assert.equal(existsSync(`${dest}.part`), false);
+    rmSync(dir, { recursive: true, force: true });
+});
+t('bitsFallbackRoute: 仅 Windows 完整权限可用，且不依赖代理是否在线', () => {
+    const bits = bitsFallbackRoute(envFull);
+    const noProxy = bitsFallbackRoute({ ...envFull, proxy: { alive: false } });
+    if (process.platform === 'win32') {
+        assert.equal(bits?.id, 'bits');
+        assert.equal(noProxy?.id, 'bits');
+        assert.equal(noProxy?.proxy, false);
+    } else {
+        assert.equal(bits, null);
+        assert.equal(noProxy, null);
+    }
+    assert.equal(bitsFallbackRoute(envSandbox), null);
+    assert.equal(bitsFallbackRoute({ ...envFull, mode: 'sandbox' }), null);
+});
+t('CLI parseArgs: 布尔开关不会吃掉后面的 URL', () => {
+    const a = parseArgs(['--no-mirrors', 'https://example.com/a.bin']);
+    assert.equal(a['no-mirrors'], true);
+    assert.deepEqual(a._, ['https://example.com/a.bin']);
+    const b = parseArgs(['https://example.com/a.bin', '--refresh']);
+    assert.equal(b.refresh, true);
+    assert.deepEqual(b._, ['https://example.com/a.bin']);
+    const c = parseArgs(['--dest', 'D:/x/a.bin', 'https://example.com/a.bin']);
+    assert.equal(c.dest, 'D:/x/a.bin');
+    assert.deepEqual(c._, ['https://example.com/a.bin']);
 });
 
 /* 镜像 */
@@ -249,6 +344,28 @@ t('guard: 允许公网 https', () => {
 t('guard: 显式放行私网', () => {
     assert.equal(validateTarget('http://127.0.0.1/a.bin', { allowPrivateHosts: true }).ok, true);
 });
+t('guard: 尾点 localhost 与 IPv4 映射的 IPv6 私网也被拒', () => {
+    assert.equal(validateTarget('http://localhost.:8080/a.bin').ok, false);
+    assert.equal(validateTarget('http://[::1]/a.bin').ok, false);
+    assert.equal(validateTarget('http://[::ffff:127.0.0.1]/a.bin').ok, false);
+    assert.equal(validateTarget('http://[::ffff:10.0.0.1]/a.bin').ok, false);
+    assert.equal(validateTarget('http://[::ffff:192.168.1.1]/a.bin').ok, false);
+    assert.equal(validateTarget('http://[::ffff:8.8.8.8]/a.bin').ok, true);
+    assert.equal(validateTarget('http://[::ffff:127.0.0.1]/a.bin', { allowPrivateHosts: true }).ok, true);
+});
+t('guard: validateRedirect 逐跳拦截公网 → 私网 / 非 http(s)', () => {
+    const from = 'https://example.com/start';
+    assert.equal(validateRedirect(from, '/next', {}).ok, true);
+    assert.equal(validateRedirect(from, 'https://example.com/next', {}).ok, true);
+    const toPrivate = validateRedirect(from, 'http://127.0.0.1/secret', {});
+    assert.equal(toPrivate.ok, false);
+    assert.match(toPrivate.reason, /私网|环回/);
+    assert.equal(validateRedirect(from, 'http://localhost./admin', {}).ok, false);
+    assert.equal(validateRedirect(from, 'file:///etc/passwd', {}).ok, false);
+    assert.equal(validateRedirect(from, 'ftp://example.com/x', {}).ok, false);
+    assert.equal(validateRedirect(from, 'http://[::ffff:10.0.0.1]/x', {}).ok, false);
+    assert.equal(validateRedirect(from, 'http://127.0.0.1/secret', { allowPrivateHosts: true }).ok, true);
+});
 t('guard: 落盘必须落在允许根内', () => {
     const roots = [process.cwd()];
     const inside = validateDest(join(process.cwd(), '_t', 'a.bin'), roots);
@@ -340,7 +457,7 @@ t('CLI --help 可用', () => {
 });
 t('CLI --version 可用', () => {
     const out = cli(['--version']);
-    assert.ok(out.includes('1.0.3'), `unexpected version: ${out}`);
+    assert.ok(out.includes('1.0.5'), `unexpected version: ${out}`);
 });
 t('progress: 设置 DL_PROGRESS_FILE 才写，patch 合并', () => {
     const dir = mkdtempSync(join(tmpdir(), 'dr-progress-'));
@@ -356,6 +473,58 @@ t('progress: 设置 DL_PROGRESS_FILE 才写，patch 合并', () => {
     assert.ok(data.startedAt > 0 && data.updatedAt >= data.startedAt);
     const noop = createProgressReporter('');
     assert.doesNotThrow(() => noop({ phase: 'done' }));
+    rmSync(dir, { recursive: true, force: true });
+});
+t('progress: 高频字节更新节流落盘，阶段/路线变化立即写', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dr-progress2-'));
+    const file = join(dir, 'progress.json');
+    let fakeNow = 1000;
+    const timers = [];
+    const report = createProgressReporter(file, { url: 'https://example.com/a.bin', phase: 'preparing' }, {
+        intervalMs: 200,
+        now: () => fakeNow,
+        setTimeoutImpl: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return entry; },
+        clearTimeoutImpl: (t) => { if (t) t.cleared = true; },
+    });
+    // 阶段变化：立即写盘
+    report({ phase: 'downloading', bytes: 0, total: 1000, kbps: 0 });
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).phase, 'downloading');
+    assert.equal(timers.length, 0);
+    // 同一时间窗内高频字节更新：合并，只挂一个定时器，文件暂时不重写
+    fakeNow = 1010;
+    report({ bytes: 100 });
+    fakeNow = 1020;
+    report({ bytes: 200 });
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 190);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).bytes, 0);
+    // 定时器到点：把最新状态写出去
+    fakeNow = 1030;
+    timers[0].fn();
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).bytes, 200);
+    // 路线变化：立即写并取消待写定时器
+    fakeNow = 1040;
+    report({ bytes: 300 });
+    assert.equal(timers.length, 2);
+    fakeNow = 1050;
+    report({ route: 'node-proxy' });
+    assert.equal(timers[1].cleared, true);
+    let data = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(data.route, 'node-proxy');
+    assert.equal(data.bytes, 300);
+    // done 立即落盘
+    fakeNow = 1060;
+    report({ bytes: 400 });
+    report({ phase: 'done', ok: true, bytes: 1000, total: 1000 });
+    data = JSON.parse(readFileSync(file, 'utf8'));
+    assert.equal(data.phase, 'done');
+    assert.equal(data.ok, true);
+    assert.equal(data.bytes, 1000);
+    // flush() 强制写出内存里的最新状态
+    fakeNow = 1070;
+    report({ bytes: 500 });
+    report.flush();
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).bytes, 500);
     rmSync(dir, { recursive: true, force: true });
 });
 t('CLI 只读会话拒绝下载（不出网）', () => {
