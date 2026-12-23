@@ -38,7 +38,7 @@ function emit(obj, resultFile) {
 
 /** 不带值的开关：遇到它们时不要把后面的参数（比如 URL）当成值吃掉。 */
 const BOOLEAN_FLAGS = new Set([
-    'refresh', 'no-mirrors', 'human', 'json', 'help', 'h', 'version', 'status', 'baseline',
+    'refresh', 'no-mirrors', 'human', 'json', 'help', 'h', 'version', 'status', 'baseline', 'overwrite',
 ]);
 
 export function parseArgs(argv) {
@@ -117,6 +117,7 @@ async function main() {
   --timeout <ms>           下载预算（默认 600000）
   --mode auto|sandbox|full 传输模式（只能比宿主权限更严）
   --special ytdlp|git      走视频/仓库特殊路径
+  --overwrite              允许替换已存在的单文件目标（默认拒绝覆盖）
   --refresh                强制重测基准
   --no-mirrors             不用镜像变体
   --config <file>          配置文件（默认 ~/.download-router/config.json）
@@ -207,6 +208,7 @@ async function main() {
         url,
         dest: args.dest ? String(args.dest) : undefined,
         sha256: args.sha256 ? String(args.sha256) : undefined,
+        overwrite: Boolean(args.overwrite),
         timeoutMs: explicit.timeoutMs,
         mode: clampTransportMode(args.mode && args.mode !== 'auto' ? String(args.mode) : undefined, gate.permission),
         special: args.special ? String(args.special) : undefined,

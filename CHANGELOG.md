@@ -3,6 +3,24 @@
 All notable changes to this project are documented here.
 项目的重要变更记录在此文件；README 只负责介绍，不写更新说明。
 
+## [Unreleased] — 前置安全修复（2026-12-24）
+
+### Security
+
+- **special 失败不回落**：`--special ytdlp|git` 失败直接返回失败并清理新建产物，不再继续落入通用 HTTP 把网页/错误内容当成功；yt-dlp 校验失败同样直接失败。
+- **sha256 缺失不判成功**：仅显式要求且实际摘要计算成功并匹配时返回 `verified: true`；摘要无法计算返回 `VERIFICATION_UNAVAILABLE`、不匹配返回 `CHECKSUM_MISMATCH`，不再静默放行。
+- **DNS/IP 绑定与完整 CIDR**：`guard.js` 覆盖完整 IPv4/IPv6 特殊用途段（含 `fe80::/10` 全段、NAT64、6to4、Teredo、NAT64、IPv4 映射内嵌判定）；运行路径解析全部 A/AAAA 并校验，fail closed。node 直连/代理、python 直连、curl 直连把连接绑定到已验证 IP（Node 代理 CONNECT 也固定 IP；curl 使用 `--resolve`；Python 用 pin 后的 getaddrinfo）。Python 改用自建 `opener` 并禁用环境代理，确保逐跳重定向/代理/绑定不被绕过。
+- **不可绑定栈 fail-closed**：python/curl 代理路径与 wget、aria2c、PowerShell、BITS 在公网目标（`allowPrivateHosts:false`）下默认禁用；显式 `security.allowPrivateHosts:true` 用于本地/内网时才允许运行。
+- **续传资源身份校验**：Node 续传需要同 URL 的元数据与强 ETag 或 Last-Modified，发送 `If-Range`，严格校验 206 的 Content-Range 起始/总数/校验器/长度；资源变化或恶意 206 拒绝追加（返回 200 时从零重下）。无校验器不发 Range；移除 wget 的不安全 `--continue`。
+- **覆盖保护与并发锁**：默认拒绝覆盖已存在目标（`DESTINATION_EXISTS`，不探测/不改写）；显式 `--overwrite` 才替换单文件。新增同目标下载锁（`DESTINATION_BUSY`、死 PID 锁可回收），所有 HTTP 栈先写 `.part`，校验通过后独占发布（`link`/`COPYFILE_EXCL`），避免并发写同一临时文件与静默覆盖。
+- **进程树终止**：新增 `lib/proc.js`，内层超时（`runToFiles` 与 yt-dlp/git）Windows 用 `taskkill /T /F`、POSIX 用进程组终止整棵进程树，并清理超时路径。
+
+### Changed
+
+- 新增 CLI `--overwrite`；默认 no-clobber。已存在 git 仓库只有显式 `overwrite:true` 时才按原有 fetch 语义执行。
+- 新增前置安全回归测试 `test/security-guard.mjs`、`test/security-special.mjs`、`test/security-resume.mjs`、`test/proc-tree.mjs`，并纳入 `npm test`。真实 Python 3 / curl 直连绑定路径已在当前机器单独实测通过；Node 绑定与代理 CONNECT 绑定有自动回归测试。
+- 已知仍留给后续更新的安全边界：凭据/敏感 URL 入库与日志脱敏、代理凭据不经 argv、完整 TaskService/Worker/FileTaskStore 的任务级锁租约与跨进程恢复、同源/会话隔离与资源上限。不把这些未完成项宣称为已实现。
+
 ## [Unreleased] — Phase 0（2026-12-24）
 
 ### Added

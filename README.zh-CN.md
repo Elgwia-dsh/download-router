@@ -138,7 +138,8 @@ download-router 干的事很简单：先看清楚这台机器上有哪些路、�
 `yt-dlp` 和 `git` 要手动开，因为它们改变了「下载」的意思：yt-dlp 会自动合成分段的视频，git 拿到的是一整个目录，不是单个文件。
 
 BITS 不支持 Range 探测，不会出现在常规候选里；只有在 Windows 完整权限下、其它路径都失败后，才作为最后兜底再试一次。
-所有传输栈都做重定向逐跳校验：不会跟随跳转到 `localhost` / 私网 / 非 http(s) 的 Location；wget、PowerShell、aria2、BITS 会先由调度器解析并校验整条重定向链，再把最终地址交给对应工具。
+
+**默认公网安全模式**（`allowPrivateHosts: false`）下，目标的全部 A/AAAA 都会解析并逐个做 CIDR 校验；node 直连/代理、python 直连、curl 直连会把连接固定到已验证的 IP（代理 CONNECT 也带已验证 IP）。python/curl 代理路径及 wget、aria2c、PowerShell、BITS 无法保证连接绑定，默认禁用；只有显式设置 `security.allowPrivateHosts: true`（本地/内网用途）时才允许这些栈运行。重定向每一跳都重新解析并校验，不会跟随跳转到 `localhost` / 私网 / 非 http(s) 的 Location。
 
 ## 镜像
 
@@ -163,6 +164,9 @@ npm i -g multiroute-dl
 # 指定存哪、顺便校验
 node bin/dl.js <url> --dest ./file.zip --sha256 <hex>
 
+# 目标已存在时默认拒绝覆盖；显式允许替换单文件
+node bin/dl.js <url> --dest ./file.zip --overwrite
+
 # 看看当前环境什么情况
 node bin/dl.js --status
 
@@ -175,7 +179,7 @@ node bin/dl.js --probe <url>
 
 默认输出 JSON（机器好读），加 `--human` 变成一句话。
 
-退出码：`0` 成功，`1` 失败或需要你自己下，`2` 参数写错了。
+退出码：`0` 成功，`1` 失败或需要你自己下，`2` 参数写错了。默认不覆盖已有目标：目标已存在返回 `DESTINATION_EXISTS`，不探测也不改写；只有显式 `--overwrite` 才替换单文件（git 已有仓库保持显式 fetch 语义）。`--sha256` 缺失/无法计算时不会再静默判成功；只有实际摘要匹配才返回 `verified: true`。
 
 ## 配置
 
@@ -194,7 +198,7 @@ node bin/dl.js <url> --config ./config.local.json
 
 下载前先过两道校验（`lib/guard.js`）：
 
-- **目标地址**：只允许 http/https；默认拒绝 `localhost`、`127.0.0.0/8`、`::1`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、CGNAT 段和 IPv6 本地地址。要下内网资源，把 `security.allowPrivateHosts` 设成 `true`。
+- **目标地址**：只允许 http/https；默认拒绝 `localhost` 及完整特殊用途 CIDR（IPv4 私网/CGNAT/环回/链路本地/文档/基准测试/组播/保留，IPv6 未指定/环回/ULA/链路本地全段 `fe80::/10`/NAT64/6to4/Teredo/文档/组播，含 IPv4 映射地址按内嵌 IPv4 判定）。运行路径解析全部 A/AAAA，任一地址为特殊段或解析失败即拒绝（fail closed）；解析得到的地址用于连接绑定。要下内网资源，把 `security.allowPrivateHosts` 设成 `true`。
 - **落盘路径**：路径规范化、解析符号链接后，必须落在允许的根目录内。`../` 穿越、换盘符一律拒绝。
   允许的根由「权限天花板」定（见下），`security.allowedDestRoots` 只能在里面收窄。
 
@@ -253,6 +257,7 @@ node bin/dl.js <url> --config ./config.local.json
 ## 自检
 
 ```bash
+npm test               # 全部离线测试（含前置安全修复回归）
 node test.mjs          # 只跑逻辑
 node test-e2e.mjs      # 本地 HTTP 端到端（不联网）
 node test.mjs --live   # 再加一次环境检查和 1 MB 测速

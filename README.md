@@ -138,7 +138,8 @@ Inside a tier it depends on where the file lives: **overseas prefers the proxy, 
 `yt-dlp` and `git` must be asked for, because they change what "download" means: yt-dlp merges video segments, git fetches a whole folder instead of one file.
 
 BITS does not support range probes, so it never appears among regular candidates; only with full permissions on Windows, after every other route has failed, it is tried once as a last resort.
-Every transport validates redirects hop by hop: a Location pointing at `localhost`, a private network, or a non-http(s) scheme is rejected. wget, PowerShell, aria2 and BITS first have the whole redirect chain resolved and validated by the scheduler, which then hands them the final URL.
+
+**Default public-safe mode** (`allowPrivateHosts: false`): every A/AAAA answer is resolved and checked against the CIDR block lists; node direct/proxy, python direct and curl direct pin the connection to validated IPs (proxy CONNECT also uses the validated IP). python/curl proxy paths and wget, aria2c, PowerShell and BITS cannot guarantee connection binding, so they are disabled by default; set `security.allowPrivateHosts: true` explicitly for local/private-network use. Redirects are re-resolved and validated at every hop; a Location pointing to localhost, a private range or a non-http(s) scheme is rejected.
 
 ## Mirrors
 
@@ -163,6 +164,9 @@ npm i -g multiroute-dl
 # pick a location, verify the checksum
 node bin/dl.js <url> --dest ./file.zip --sha256 <hex>
 
+# an existing target is refused by default; explicitly allow replacing a single file
+node bin/dl.js <url> --dest ./file.zip --overwrite
+
 # what does this machine look like right now?
 node bin/dl.js --status
 
@@ -175,7 +179,7 @@ node bin/dl.js --probe <url>
 
 JSON by default (easy for machines). Add `--human` for one line.
 
-Exit codes: `0` ok, `1` failed or you need to download it yourself, `2` bad arguments.
+Exit codes: `0` ok, `1` failed or you need to download it yourself, `2` bad arguments. Existing targets are refused by default with `DESTINATION_EXISTS` (no probing, no overwrite); only explicit `--overwrite` replaces a single file (an existing git repository keeps explicit fetch semantics). A requested `--sha256` that is missing or cannot be computed is no longer treated as success; `verified: true` is returned only when the actual digest matches.
 
 ## Configuration
 
@@ -195,7 +199,7 @@ the temp file that probes writability).
 
 Two checks run before any download (`lib/guard.js`):
 
-- **Target URL** — http/https only. `localhost`, `127.0.0.0/8`, `::1`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, CGNAT and IPv6 local ranges are refused by default. Downloading from a private host needs `security.allowPrivateHosts: true`.
+- **Target URL** — http/https only. `localhost` and the full special-purpose CIDR sets are refused by default (IPv4 private/CGNAT/loopback/link-local/documentation/benchmarking/multicast/reserved; IPv6 unspecified/loopback/ULA/full `fe80::/10` link-local/NAT64/6to4/Teredo/documentation/multicast; IPv4-mapped addresses are judged by their embedded IPv4). The runtime resolves every A/AAAA answer and rejects on any special-purpose address or DNS failure (fail closed); validated addresses are pinned for the connection. Downloading from a private host needs `security.allowPrivateHosts: true`.
 - **Destination path** — normalised and symlink-resolved, then it must sit inside an allowed root. `../` escapes and drive changes are refused. The allowed roots come from the permission ceiling below; `security.allowedDestRoots` can only narrow them.
 
 A failed check means no probing and no writing — the call returns `blocked: true` with the reason.
@@ -255,6 +259,7 @@ Both live in the data folder (default `~/.download-router`).
 ## Tests
 
 ```bash
+npm test               # all offline tests (including prerequisite security regressions)
 node test.mjs          # logic only
 node test-e2e.mjs      # local HTTP end-to-end (no network)
 node test.mjs --live   # plus one environment check and one 1 MB probe

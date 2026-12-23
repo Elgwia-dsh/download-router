@@ -4,7 +4,7 @@
 # 用法：python pyfetch.py --request <req.json> --result <res.json>
 # request: {mode: probe|fetch, url, dest?, proxy?, bytes?, timeoutMs?}
 # result:  {ok, status, bytes, total, ms, kbps, sha256?, error?}
-import sys, json, time, os, re, hashlib, urllib.request, urllib.error
+import sys, json, time, os, re, hashlib, socket, urllib.request, urllib.error
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -18,6 +18,9 @@ def build_opener(proxy):
     handlers = [NoRedirect()]
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    else:
+        # Direct path must not silently use environment proxies: the pinned IP would be bypassed.
+        handlers.append(urllib.request.ProxyHandler({}))
     return urllib.request.build_opener(*handlers)
 
 
@@ -41,18 +44,38 @@ def main():
 
     url = req.get("url")
     proxy = req.get("proxy")
+    pin_host = req.get("pinHost")
+    pin_ips = [str(ip) for ip in (req.get("pinIps") or []) if str(ip)]
     mode = req.get("mode", "probe")
     timeout = max(1, int(req.get("timeoutMs", 30000) / 1000))
     t0 = time.time()
     out = {"ok": False, "status": 0, "bytes": 0, "ms": 0, "kbps": 0}
 
     try:
+        # Bind this request's hostname to the already validated addresses from Node.
+        # SNI/Host stay the original hostname; every address was CIDR-checked upstream.
+        orig_getaddrinfo = socket.getaddrinfo
+        if pin_host and pin_ips:
+            def pinned_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+                if host == pin_host:
+                    out = []
+                    for ip in pin_ips:
+                        fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+                        try:
+                            out.extend(orig_getaddrinfo(ip, port, fam, type or socket.SOCK_STREAM,
+                                                       proto, socket.AI_NUMERICHOST))
+                        except Exception:
+                            pass
+                    if out:
+                        return out
+                return orig_getaddrinfo(host, port, family, type, proto, flags)
+            socket.getaddrinfo = pinned_getaddrinfo
         opener = build_opener(proxy)
         headers = {"User-Agent": "download-router/1.0"}
         if mode == "probe":
             n = int(req.get("bytes", 1048576))
             headers["Range"] = "bytes=0-%d" % (n - 1)
-        r = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+        r = opener.open(urllib.request.Request(url, headers=headers), timeout=timeout)
         out["status"] = r.status
         try:
             cr = r.headers.get("Content-Range") or ""
@@ -81,13 +104,14 @@ def main():
             os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
             h = hashlib.sha256()
             got = 0
-            with open(dest + ".part", "wb") as f:
+            # Write directly to the caller-provided unique work path; Node publishes
+            # atomically after validation. Never truncate/append an unknown target.
+            with open(dest, "wb") as f:
                 while True:
                     chunk = r.read(1 << 20)
                     if not chunk:
                         break
                     h.update(chunk); f.write(chunk); got += len(chunk)
-            os.replace(dest + ".part", dest)
             out["bytes"] = got
             out["sha256"] = h.hexdigest()
             out["ok"] = got > 0
