@@ -183,7 +183,7 @@ node bin/dl.js --probe <url>
 
 ## 作为 Codex 插件安装
 
-仓库根目录本身就是一个 Codex 插件：`.codex-plugin/plugin.json` 是清单，`skills/download-router/SKILL.md` 教 Codex 调用随包附带的 CLI。在 Codex 的插件归档安装入口（`Customize → Plugins`）选择根目录直接包含 `.codex-plugin/` 和 `skills/` 的 ZIP 即可；这种「插件文件就在归档根目录」的发布 ZIP 最稳妥。GitHub 源码页的「Download ZIP」会多套一层 `download-router-main/`，有些 Codex 版本不认这种目录作为插件根；如果被拒绝，就改用根目录布局的发布 ZIP。
+仓库根目录本身就是一个 Codex 插件：`.codex-plugin/plugin.json` 是清单，`skills/download-router/SKILL.md` 教 Codex 调用随包附带的 CLI。在 Codex 的插件归档安装入口（`Customize → Plugins`）选择根目录直接包含 `.codex-plugin/` 和 `skills/` 的 ZIP 即可；这种「插件文件就在归档根目录」的 ZIP 最稳妥。GitHub 源码页的「Download ZIP」会多套一层 `download-router-main/`，有些 Codex 版本不认这种目录作为插件根；如果被拒绝，就重新打包，让 `.codex-plugin/`、`skills/`、`bin/`、`lib/`、`package.json` 等顶层内容直接位于归档根目录。
 
 这个 skill 用 Node 18+ 直接运行随包的 `bin/dl.js`，不需要 npm install。默认只把文件下到当前工作区；要下到工作区之外，会话本身必须有对应权限。启用插件后直接让 Codex 下载文件，它会自己挑能走的路，不用再手工一遍遍试 curl/wget/node。
 
