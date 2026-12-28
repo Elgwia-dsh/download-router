@@ -181,6 +181,12 @@ JSON by default (easy for machines). Add `--human` for one line.
 
 Exit codes: `0` ok, `1` failed or you need to download it yourself, `2` bad arguments. Existing targets are refused by default with `DESTINATION_EXISTS` (no probing, no overwrite); only explicit `--overwrite` replaces a single file (an existing git repository keeps explicit fetch semantics). A requested `--sha256` that is missing or cannot be computed is no longer treated as success; `verified: true` is returned only when the actual digest matches.
 
+## Install as a Codex plugin
+
+The repository root is a Codex plugin: `.codex-plugin/plugin.json` declares it and `skills/download-router/SKILL.md` teaches Codex to call the bundled CLI. Install a plugin archive whose root contains `.codex-plugin/` and `skills/` through Codex's plugin archive installer (`Customize → Plugins`). Use a ZIP with the plugin files directly at the archive root; that layout is the most reliable. GitHub's source "Download ZIP" adds one top-level `download-router-main/` folder, which some Codex versions do not accept as a plugin root — if yours rejects it, use the root-layout release ZIP instead.
+
+The skill runs the bundled `bin/dl.js` with Node 18+, so no npm install is needed. It keeps downloads inside the current workspace by default; downloading outside it requires the session itself to have that permission. Once the plugin is enabled, ask Codex to download a file and it will pick a working route instead of retrying curl/wget/node by hand.
+
 ## Configuration
 
 Priority: **defaults < config file < environment < command line**.

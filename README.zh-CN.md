@@ -181,6 +181,12 @@ node bin/dl.js --probe <url>
 
 退出码：`0` 成功，`1` 失败或需要你自己下，`2` 参数写错了。默认不覆盖已有目标：目标已存在返回 `DESTINATION_EXISTS`，不探测也不改写；只有显式 `--overwrite` 才替换单文件（git 已有仓库保持显式 fetch 语义）。`--sha256` 缺失/无法计算时不会再静默判成功；只有实际摘要匹配才返回 `verified: true`。
 
+## 作为 Codex 插件安装
+
+仓库根目录本身就是一个 Codex 插件：`.codex-plugin/plugin.json` 是清单，`skills/download-router/SKILL.md` 教 Codex 调用随包附带的 CLI。在 Codex 的插件归档安装入口（`Customize → Plugins`）选择根目录直接包含 `.codex-plugin/` 和 `skills/` 的 ZIP 即可；这种「插件文件就在归档根目录」的发布 ZIP 最稳妥。GitHub 源码页的「Download ZIP」会多套一层 `download-router-main/`，有些 Codex 版本不认这种目录作为插件根；如果被拒绝，就改用根目录布局的发布 ZIP。
+
+这个 skill 用 Node 18+ 直接运行随包的 `bin/dl.js`，不需要 npm install。默认只把文件下到当前工作区；要下到工作区之外，会话本身必须有对应权限。启用插件后直接让 Codex 下载文件，它会自己挑能走的路，不用再手工一遍遍试 curl/wget/node。
+
 ## 配置
 
 优先级：**默认值 < 配置文件 < 环境变量 < 命令行参数**。

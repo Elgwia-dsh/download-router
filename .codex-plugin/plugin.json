@@ -1,0 +1,36 @@
+{
+  "name": "download-router",
+  "version": "1.0.5",
+  "description": "Multi-route download scheduler: probes the transport stacks available on this machine, ranks them by measured speed, and downloads through the best working route. Replaces repeated blind retries with node/python/curl/wget/aria2c/PowerShell/BITS routes, direct or via proxy, plus mirrors.",
+  "author": {
+    "name": "Elgwia-dsh"
+  },
+  "homepage": "https://github.com/Elgwia-dsh/download-router",
+  "repository": "https://github.com/Elgwia-dsh/download-router",
+  "license": "MIT",
+  "keywords": [
+    "download",
+    "download-manager",
+    "download-router",
+    "mirror",
+    "network",
+    "cli"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Download Router",
+    "shortDescription": "Pick the fastest working route and download",
+    "longDescription": "download-router checks which download transports actually work on this machine, measures each one, tries the fastest candidates first, and falls back safely when none meet the baseline. Use it for GitHub releases, large files, Hugging Face models, npm tarballs and mirror-friendly URLs instead of trying curl, wget and node one after another.",
+    "developerName": "Elgwia-dsh",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/Elgwia-dsh/download-router",
+    "defaultPrompt": [
+      "Download this file with download-router",
+      "Find the fastest route for this URL and download it"
+    ]
+  }
+}

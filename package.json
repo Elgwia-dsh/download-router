@@ -34,6 +34,8 @@
     "./package.json": "./package.json"
   },
   "files": [
+    ".codex-plugin",
+    "skills",
     "bin",
     "lib",
     "config.example.json",
